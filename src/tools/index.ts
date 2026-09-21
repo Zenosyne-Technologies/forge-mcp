@@ -5,12 +5,15 @@ import {
   getServerStatusTool,
   getServerTool,
   listServersTool,
+  rebootServerTool,
 } from "./servers.js";
 import {
+  deploySiteTool,
   getDeploymentScriptTool,
   getDeploymentsTool,
   getSiteTool,
   listSitesTool,
+  resetDeploymentStateTool,
 } from "./sites.js";
 
 /** Everything a tool handler is given. */
@@ -52,6 +55,13 @@ export interface ToolDefinition<S extends ZodRawShape = ZodRawShape> {
  * that server's sites, then one site, then what has been deployed to a site and
  * what will run the next time one is. Each detail tool sits next to the list tool
  * that hands out the id it takes.
+ *
+ * The reads come first and the writes after them, which is the same walk one step
+ * further: a caller finds the ids by reading, and only then has something to write
+ * to. Within the writes, the two deployment ones sit next to each other because the
+ * same read — get_deployments with a page size of one — both precedes a reset and
+ * resolves either of them, and the reboot sits last because it is the coarsest thing
+ * on this list: it takes down every site on the box, not one site's deployment.
  */
 export const tools: ToolDefinition[] = [
   listServersTool,
@@ -61,4 +71,7 @@ export const tools: ToolDefinition[] = [
   getSiteTool,
   getDeploymentsTool,
   getDeploymentScriptTool,
+  deploySiteTool,
+  resetDeploymentStateTool,
+  rebootServerTool,
 ];

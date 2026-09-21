@@ -8,8 +8,10 @@ import {
 } from "../upstream-text.js";
 
 /**
- * The parts every read tool shares: argument validation, cursor pagination, and the
- * coercion that decides what upstream text is allowed to reach the agent.
+ * The parts every tool shares: argument validation, cursor pagination, the coercion
+ * that decides what upstream text is allowed to reach the agent — and, at the end of
+ * this file, the write path's own two rules, which exist because a write's 202 is an
+ * acceptance rather than an outcome.
  *
  * Everything a tool returns is read by a model that also holds `reboot_server` and
  * `update_deployment_script`, and a server name, a site domain or a git branch is
@@ -670,3 +672,107 @@ export const pageShape = {
       "The next_cursor returned by a previous call; omit it for the first page.",
     ),
 };
+
+/* -------------------------------------------------------------- the write path */
+
+/**
+ * What stands in front of every result a write tool returns.
+ *
+ * Four of Forge's five write endpoints declare `Processing mode: async` and answer
+ * **202 Accepted**, which means the request was taken, not that the work is done: a
+ * deployment may still be queued, a reboot may not have begun, a reset may not have
+ * landed — and any of the three may fail minutes later, long after this call
+ * returned. Nothing in this server can see that, and nothing in a write result is
+ * evidence of it.
+ *
+ * That gap is the whole hazard. A tool result that reads as completion is one a model
+ * reports as completion, and "deployed" said on the strength of a 202 is a false
+ * statement about production. So the acceptance is labelled where it is read — first
+ * key of the result, ahead of anything else — in the same imperative voice as
+ * `RECORD_DATA_LABEL` and `UPSTREAM_LABEL`, and every write tool names the read-back
+ * that actually answers the question in `confirm_with`.
+ *
+ * It is deliberately the same sentence for all three tools. What differs between them
+ * is only which tool resolves it, and that already travels in its own field.
+ */
+export const ACCEPTED_NOT_DONE_LABEL =
+  "Forge ACCEPTED this request for asynchronous processing; it did not report the work as done. It may still be queued, it may be running, and it may fail after this call returned. This server cannot tell which, and nothing in this result is evidence either way — so do not report this as deployed, rebooted, cleared, completed or successful. Read the resource back with the tool named in confirm_with, and report what THAT returns.";
+
+/**
+ * What a write tool returns once Forge has accepted the request.
+ *
+ * `addressed` carries the identifiers the call actually used, taken from the values
+ * `requirePathSegment` validated into the path rather than from the raw arguments,
+ * for the reason `projectServerStatus` keeps an id beside a health verdict: an
+ * acceptance that cannot be attributed is a hazard, and a condensed transcript can
+ * separate a result from the `tool_use` block that gave it a subject. The subject
+ * travels with the acceptance.
+ *
+ * There is no field for anything Forge sent back. That is the projection rule of this
+ * codebase applied to a write: nothing is copied out of the response, so nothing in
+ * it — a `status` that says `finished`, a `message`, anything an account owner or an
+ * upstream proxy can write — can reach the agent's context or contradict the label.
+ * A write path has no legitimate need for upstream prose, so it quotes none.
+ */
+export interface AcceptedWriteResult {
+  /** `ACCEPTED_NOT_DONE_LABEL`, first so it is read before everything it governs. */
+  accepted_notice: string;
+  /** The one value, and deliberately not "ok", "done" or a boolean. */
+  outcome: "accepted_for_processing";
+  /** The identifiers this call addressed, as they were validated into the path. */
+  addressed: Record<string, string>;
+  /** The read-back that answers what this result cannot. */
+  confirm_with: string;
+}
+
+/** Assembles a write result. One function, so no write tool can omit the label. */
+export function acceptedForProcessing(
+  addressed: Record<string, string>,
+  confirm_with: string,
+): AcceptedWriteResult {
+  return {
+    accepted_notice: ACCEPTED_NOT_DONE_LABEL,
+    outcome: "accepted_for_processing",
+    addressed,
+    confirm_with,
+  };
+}
+
+/**
+ * Send one write, and classify what comes back by whether Forge answered at all.
+ *
+ * The response is read by nothing and discarded — see `AcceptedWriteResult`. What
+ * this function is really for is the failure side, where a write differs from a read
+ * in the one way that matters:
+ *
+ *  - **Forge answered with a status.** 403, 404, 422 — the request reached Forge and
+ *    Forge declined it, so nothing happened and `describeHttpFailure` has already
+ *    said why. That `ForgeError` is rethrown untouched, upstream detail redacted,
+ *    neutralised and bounded exactly as on the read path; this adds nothing to it.
+ *  - **No answer came back.** A timeout, a dropped connection, a TLS failure. For a
+ *    GET that is simply a wasted round trip. For a write it is the whole question:
+ *    the request may have been received and executed in full with only the reply
+ *    lost, which is why `REQUEST_TIMEOUT_MS` in `src/client.ts` calls a timed-out
+ *    write an UNKNOWN outcome rather than a failed one. Reported as "failed" it
+ *    invites a retry that performs the action twice. So it is reported as what it is,
+ *    with the same read-back an accepted write names — an accepted-but-asynchronous
+ *    write and a write with no answer are the same category of unknown, resolved the
+ *    same way.
+ *
+ * `status === undefined` is the test for the second case rather than the error's
+ * type, because a `ForgeError` without a status is raised by this codebase before or
+ * instead of an HTTP exchange, and that is precisely the "we do not know" case.
+ */
+export async function sendWrite(
+  send: () => Promise<unknown>,
+  confirm_with: string,
+): Promise<void> {
+  try {
+    await send();
+  } catch (error) {
+    if (error instanceof ForgeError && error.status !== undefined) throw error;
+    throw new ForgeError(
+      `Forge never answered this write, so its outcome is UNKNOWN — not failed. The request may have been received and carried out in full with only the reply lost on the way back. Do not retry it and do not report that nothing happened: establish the actual state first with ${confirm_with}, then decide deliberately whether to send it again.`,
+    );
+  }
+}
