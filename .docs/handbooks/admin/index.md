@@ -6,7 +6,7 @@ summary: The table of contents for one handbook audience — every page in this 
 keywords: [handbook, index, pages, audience]
 level: project
 created: 2026-09-02
-updated: 2026-09-07
+updated: 2026-09-22
 ---
 
 # Handbook Index
@@ -19,6 +19,5 @@ updated: 2026-09-07
 
 | item | sources | what it covers | status | updated |
 |---|---|---|---|---|
-| [configuration](configuration.md) | `src/org.ts`, `src/client.ts` | The environment variables forge-mcp reads, what happens with one Forge organization versus several, and what to do about each organization-resolution error message. | active | 2026-09-02 |
+| [configuration](configuration.md) | `src/org.ts`, `src/client.ts`, `src/tools/index.ts` | The environment variables forge-mcp reads, what happens with one Forge organization versus several, what to do about each organization-resolution error message, and how to gate its tools in an MCP client using their annotations. | active | 2026-09-22 |
 | [error-messages](error-messages.md) | `src/errors.ts` | What a failed tool call's message means when it quotes Forge's own words — the "Forge reported this text..." label, why it appears, and why a secret you set never shows up as itself. | active | 2026-09-02 |
-| [read-tools](read-tools.md) | `src/tools/servers.ts`, `src/tools/sites.ts`, `src/tools/common.ts`, `src/upstream-text.ts` | What list_servers, get_server, get_server_status, list_sites, get_site, get_deployments and get_deployment_script return, how to page through results with cursor and page_size, what the read-only annotations mean for an agent client, which fields and related records never appear on purpose, why a name or domain can render slightly differently than in the Forge dashboard, and how to tell when a shown deployment script is not byte-for-byte what Forge has stored. | active | 2026-09-07 |

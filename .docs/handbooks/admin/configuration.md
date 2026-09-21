@@ -2,19 +2,21 @@
 doc: Configuring forge-mcp
 type: handbook
 status: active
-summary: The environment variables forge-mcp reads, what happens with one Forge organization versus several, and what to do about each organization-resolution error message.
-keywords: [configuration, forge-org, forge-api-key, environment, organization, troubleshooting]
+summary: The environment variables forge-mcp reads, what happens with one Forge organization versus several, what to do about each organization-resolution error message, and how to gate its tools in an MCP client using their annotations.
+keywords: [configuration, forge-org, forge-api-key, environment, organization, troubleshooting, annotations, readOnlyHint, destructiveHint, idempotentHint, gating]
 level: project
 audience: admin
 module: configuration
 sources:
   - src/org.ts
   - src/client.ts
+  - src/tools/index.ts
 related:
   - "[[organization-resolution]]"
   - "[[error-messages]]"
+  - "[[servers-sites-and-deployments]]"
 created: 2026-09-02
-updated: 2026-09-03
+updated: 2026-09-22
 ---
 
 # Configuring forge-mcp
@@ -55,6 +57,14 @@ Read that report for what it says, which is narrower than "the call failed": no 
 - **Every tool this server exposes today only reads** — listing servers, listing sites, fetching one server. A timeout on one of those costs nothing but a wasted round trip, so just ask again.
 - **Once a tool can change something** — trigger a deployment, reboot a server, rewrite a deployment script — a timeout on it is an *unknown* outcome, not a failed one. Do not repeat the call, and do not let an agent repeat it, on the assumption that nothing happened: check in the Forge dashboard, or with a read-only tool, whether the action actually took effect, and send it again only if it did not.
 
+## Gating tools in an MCP client
+
+Every tool this server exposes carries annotations that describe its risk: `readOnlyHint`, `destructiveHint`, `idempotentHint`. All seven read tools — `list_servers`, `get_server`, `get_server_status`, `list_sites`, `get_site`, `get_deployments`, `get_deployment_script` — carry `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`.
+
+An MCP client that gates tool calls — auto-approving safe ones, asking before a risky one, deciding whether a retry after a timeout is safe — can read these flags instead of keeping its own hand-maintained list of which forge-mcp tools are safe. If your client supports policy based on annotations, these seven currently qualify for the least-restrictive tier: calling one twice in a row is exactly as safe as calling it once, and nothing about your Forge account changes as a result.
+
+Configure this now rather than after the fact: the write tools planned for stage 3 of this project will carry `destructiveHint: true`, and a client already gating on annotations picks that up automatically the moment those tools land, with no hand-kept list to update.
+
 ## See also
 
-[[organization-resolution]] for how this works internally. [[error-messages]] for what it means when a failed tool call quotes text Forge itself reported.
+[[organization-resolution]] for how this works internally. [[error-messages]] for what it means when a failed tool call quotes text Forge itself reported. [[servers-sites-and-deployments]] for what these tools let you ask, in plain language.
