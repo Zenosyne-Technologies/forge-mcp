@@ -43,9 +43,9 @@ output.
 
 ### Writes are off by default
 
-**A fresh install cannot deploy, reboot or reset anything.** Every write tool is registered and
-visible, and every one of them refuses until an operator sets `FORGE_WRITES_ENABLED=1` and restarts
-the server:
+**A fresh install cannot deploy, reboot or reset anything.** The three write tools registered today
+(`deploy_site`, `reset_deployment_state`, `reboot_server` — see [Tools](#tools)) are visible, and
+every one of them refuses until an operator sets `FORGE_WRITES_ENABLED=1` and restarts the server:
 
 ```bash
 FORGE_WRITES_ENABLED=1                 # exactly "1" — not true, yes, on, or a typo
@@ -60,7 +60,11 @@ production out of the box, and the default is what most installs keep.
 An allowlist that is absent narrows nothing; one that is present permits only the ids it names,
 matched exactly (`007` is not `7`). A site-scoped write must satisfy **both** lists — which of them
 apply is decided by the tool's own declared arguments, not by what a caller passes. A list that is
-present and names nothing — `,` or `"   "` — permits nothing.
+present and names nothing — `,` or `"   "` — permits nothing. `reboot_server` addresses a server
+only, never a site — it takes down every site on the box and names none of them — so
+`FORGE_WRITABLE_SITE_IDS` cannot apply to it and does not narrow it; only
+`FORGE_WRITABLE_SERVER_IDS` does. To keep an agent away from a server entirely, including its
+reboot, name it in that list.
 
 Until then — and for any id outside the allowlists — a write tool returns the same refusal: a
 result, not an error, saying that this server is configured not to perform the write, that nothing
@@ -73,6 +77,15 @@ and a tool description is text a model can be argued past, but a deployment list
 messages, authors and branch names written by anyone who can push to the deployed repository — and
 that text cannot argue with a comparison against this server's own environment, made before a
 request exists. No tool argument reaches it.
+
+This scope belongs to **this running server process**, not to your Forge token. The same token,
+used from a second forge-mcp instance that leaves these variables unset, from a different MCP
+server, or from one `curl` request against the Forge API directly, reaches every server and site
+your organization access allows — none of that is narrowed by anything set here. Narrowing the
+credential itself is a separate, complementary control: check your Forge account's own API token
+settings for scoping a token more narrowly, and see
+[the admin handbook's configuration page](.docs/handbooks/admin/configuration.md) for the fuller
+explanation of what this narrows and what it does not.
 
 ## Tools
 
@@ -88,21 +101,28 @@ Seven read tools:
 | `get_deployments` | Deployment history for a site |
 | `get_deployment_script` | The current deployment script for a site |
 
-Five write tools, which **change production infrastructure**:
+Three write tools are registered today, and **change production infrastructure**:
 
 | Tool | What it does |
 |---|---|
 | `deploy_site` | Trigger a deployment |
-| `update_deployment_script` | Replace a site's deployment script |
-| `set_push_to_deploy` | Enable or disable push-to-deploy |
 | `reset_deployment_state` | Clear a stuck deployment state |
 | `reboot_server` | Reboot a server |
 
-Every tool declares MCP annotations (`readOnlyHint`, `destructiveHint`), so a client can require
-confirmation for the write tools without maintaining its own list. This matters more than it may
-appear: these tools address infrastructure by numeric id, and nothing distinguishes a staging
-server from a production one except the number. That is also why the write tools are off until an
-operator names the numbers — see [Writes are off by default](#writes-are-off-by-default).
+Two more are planned, to bring the total to five, and are **not registered yet** — calling them is
+not possible today:
+
+| Tool (planned) | What it does |
+|---|---|
+| `update_deployment_script` | Replace a site's deployment script |
+| `set_push_to_deploy` | Enable or disable push-to-deploy |
+
+Every registered tool declares MCP annotations (`readOnlyHint`, `destructiveHint`), so a client can
+require confirmation for the write tools without maintaining its own list; the two planned tools are
+expected to carry the same write annotations when they land. This matters more than it may appear:
+these tools address infrastructure by numeric id, and nothing distinguishes a staging server from a
+production one except the number. That is also why the write tools are off until an operator names
+the numbers — see [Writes are off by default](#writes-are-off-by-default).
 
 ### Tools you will not find here
 

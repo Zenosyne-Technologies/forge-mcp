@@ -2,8 +2,8 @@
 doc: Configuring forge-mcp
 type: handbook
 status: active
-summary: The environment variables forge-mcp reads, why writes are off until an operator opts in and exactly what that first refusal looks like, how FORGE_WRITES_ENABLED and the two id allowlists are parsed, what happens with one Forge organization versus several, what to do about each organization-resolution error message, and how to gate its tools in an MCP client using their annotations.
-keywords: [configuration, forge-org, forge-api-key, forge-writes-enabled, forge-writable-server-ids, forge-writable-site-ids, write scope, allowlist, default off, first run, environment, organization, troubleshooting, annotations, readOnlyHint, destructiveHint, idempotentHint, gating]
+summary: The environment variables forge-mcp reads, why writes are off until an operator opts in and exactly what that first refusal looks like, how FORGE_WRITES_ENABLED and the two id allowlists are parsed, why this scope narrows the server process rather than the Forge token, what happens with one Forge organization versus several, what to do about each organization-resolution error message, and how to gate its tools in an MCP client using their annotations.
+keywords: [configuration, forge-org, forge-api-key, forge-writes-enabled, forge-writable-server-ids, forge-writable-site-ids, write scope, allowlist, default off, first run, environment, organization, troubleshooting, annotations, readOnlyHint, destructiveHint, idempotentHint, gating, process-scoped, token scoping]
 level: project
 audience: admin
 module: configuration
@@ -16,6 +16,7 @@ related:
   - "[[organization-resolution]]"
   - "[[error-messages]]"
   - "[[servers-sites-and-deployments]]"
+  - "[[write-path]]"
 created: 2026-09-02
 updated: 2026-09-22
 ---
@@ -61,7 +62,7 @@ Surrounding whitespace is trimmed, so `FORGE_WRITES_ENABLED=" 1 "` enables write
 
 ### Narrowing which ids may be written to
 
-Enabling writes permits a write to **any** server or site the token can see. The two allowlists narrow that:
+Enabling writes lets **this server** send a write to any server or site your token can see — nothing about the token itself changes. The two allowlists narrow what this server will act on:
 
 ```bash
 FORGE_WRITES_ENABLED=1
@@ -76,6 +77,14 @@ FORGE_WRITABLE_SITE_IDS=5001
 - **`reboot_server` is not narrowed by the site list.** A reboot takes down every site on the box and names none of them, so only `FORGE_WRITABLE_SERVER_IDS` constrains it. To keep an agent away from a server entirely, name servers.
 
 Ids come from `list_servers` and `list_sites` — the same values the tools take as arguments.
+
+### What this narrows, and what it does not
+
+`FORGE_WRITES_ENABLED` and the two allowlists are read from **this running server's own environment**, on every write, and they change nothing about your Forge token. They are a property of this process, not of the credential it uses.
+
+That has a consequence worth stating plainly, because "only these servers" reads, at first glance, like a statement about the token: it is not. The same token, used by a second forge-mcp instance that leaves these variables unset, by an entirely different MCP server, or by one `curl` request against the Forge API directly, is narrowed by none of this — it reaches every server and site your organization access allows, exactly as if this server's allowlists did not exist. An operator who configures this server's allowlists and concludes that their *token's* blast radius is now one server has drawn the wrong conclusion from a real control.
+
+If you want the credential itself narrowed — so that a leaked token, or any other tool that ends up holding it, cannot reach servers you did not intend — that is a property of the token, not of this server, and Forge's own API token settings are where it is set: check what your Forge account offers there for limiting a token's own reach (for example, issuing a separate, more narrowly scoped token for this server rather than reusing an account-wide one). The two controls are complementary, not redundant: this server's allowlists narrow what *this configured process* will attempt; scoping the token at Forge narrows what *the credential itself* can do, everywhere it is used.
 
 ### What you see when writes are not permitted
 
@@ -126,8 +135,8 @@ Every Forge API request is capped at 30 seconds. If Forge itself hangs, forge-mc
 
 Read that report for what it says, which is narrower than "the call failed": no answer came back within 30 seconds. The request may well have reached Forge and been carried out in full, with only the reply lost on the way back.
 
-- **Every tool this server exposes today only reads** — listing servers, listing sites, fetching one server. A timeout on one of those costs nothing but a wasted round trip, so just ask again.
-- **Once a tool can change something** — trigger a deployment, reboot a server, rewrite a deployment script — a timeout on it is an *unknown* outcome, not a failed one. Do not repeat the call, and do not let an agent repeat it, on the assumption that nothing happened: check in the Forge dashboard, or with a read-only tool, whether the action actually took effect, and send it again only if it did not.
+- **Most of what this server exposes only reads** — listing servers, listing sites, fetching one server, and so on. A timeout on one of those costs nothing but a wasted round trip, so just ask again.
+- **A tool that can change something is different** — `deploy_site`, `reboot_server` and `reset_deployment_state` all do, once writes are enabled and in scope. A timeout on one of those is an *unknown* outcome, not a failed one. Do not repeat the call, and do not let an agent repeat it, on the assumption that nothing happened: check in the Forge dashboard, or with a read-only tool, whether the action actually took effect, and send it again only if it did not.
 
 ## Gating tools in an MCP client
 
@@ -135,7 +144,9 @@ Every tool this server exposes carries annotations that describe its risk: `read
 
 An MCP client that gates tool calls — auto-approving safe ones, asking before a risky one, deciding whether a retry after a timeout is safe — can read these flags instead of keeping its own hand-maintained list of which forge-mcp tools are safe. If your client supports policy based on annotations, these seven currently qualify for the least-restrictive tier: calling one twice in a row is exactly as safe as calling it once, and nothing about your Forge account changes as a result.
 
-Configure this now rather than after the fact: the write tools planned for stage 3 of this project will carry `destructiveHint: true`, and a client already gating on annotations picks that up automatically the moment those tools land, with no hand-kept list to update.
+The three write tools — `deploy_site`, `reset_deployment_state` and `reboot_server` — carry `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`: not idempotent on purpose, because calling any of them twice repeats the action rather than confirming it. A client already gating on annotations needs no hand-kept list to require confirmation for these three; it picks them up the same way it picks up the read tools.
+
+Two more write tools are planned (`update_deployment_script`, `set_push_to_deploy`) but are not registered yet — they cannot be called today. When they land they are expected to carry the same `destructiveHint: true` treatment, and a client gating on annotations will pick that up automatically with no list to update.
 
 ## See also
 
