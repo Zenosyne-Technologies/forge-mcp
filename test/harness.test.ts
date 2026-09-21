@@ -13,19 +13,28 @@ import { fileURLToPath } from "node:url";
 
 import { beforeAll, describe, expect, it } from "vitest";
 
-import { ForgeClient } from "../src/client.js";
+import { FORGE_API_BASE, ForgeClient } from "../src/client.js";
+import { ForgeError } from "../src/errors.js";
 import {
   clientWriteLedgerInstalled,
   installClientWriteLedger,
 } from "./support/client-ledger.js";
+import type { FakeFetch } from "./support/fake-fetch.js";
 import {
   ALLOWED_METHOD,
+  UnsanctionedWriteError,
+  WRITE_IS_SERVED_ON_PURPOSE,
   WriteAttemptError,
+  attemptWrite,
   attemptedCalls,
   fakeFetch,
+  fakeFetchServingWrite,
   fixture,
   resetCallLedger,
+  sanctionedServedWrites,
   servedCalls,
+  unsanctionedWrites,
+  writeAttempt,
 } from "./support/fake-fetch.js";
 import {
   UNREADABLE_METHOD,
@@ -469,6 +478,400 @@ describe("no test performs a write of any kind", () => {
 
     expect(attemptedCalls().map((call) => call.method)).toContain("POST");
     expect(servedCalls()).toEqual([]);
+  });
+});
+
+/**
+ * How a write tool is tested: by the request it builds, not by one anybody sends.
+ *
+ * The seam refuses every non-GET, and that refusal is the assertion — the tool
+ * constructs a request, `fakeFetch` records it and throws, and the test reads the
+ * recorded attempt back out. Nothing is sent, nothing is answered, and the shape a
+ * write tool would put on the wire is still pinned down to its method, its target and
+ * its body.
+ *
+ * The tests below stand in for the write tools with `client.request("POST", …)`,
+ * because that is precisely what a write tool will do and it is the layer both locks
+ * watch. When the five tools arrive they replace the stand-in and nothing else.
+ */
+/**
+ * A write-serving fake built in the two places that would arm a whole FILE.
+ *
+ * The consent token is a call-site opt-in, and a closure would have made that a
+ * convention rather than a rule: a fake built once out here keeps its sanction for the
+ * lifetime of the module, so every test below would have served writes without saying
+ * anything. These two are built on purpose and must refuse — see the tests that use
+ * them. Construction itself records nothing, so their existence costs the suite nothing.
+ */
+const servingFakeBuiltAtModuleScope = fakeFetchServingWrite(
+  WRITE_IS_SERVED_ON_PURPOSE,
+  "built at module scope on purpose, to prove it will not serve",
+  { body: { data: {} }, status: 202 },
+);
+let servingFakeBuiltInBeforeAll: FakeFetch | null = null;
+
+beforeAll(() => {
+  servingFakeBuiltInBeforeAll = fakeFetchServingWrite(
+    WRITE_IS_SERVED_ON_PURPOSE,
+    "built in beforeAll on purpose, to prove it will not serve",
+    { body: { data: {} }, status: 202 },
+  );
+});
+
+describe("a write is verified by its attempt, and never sent", () => {
+  const DEPLOY_PATH = "/orgs/zenosyne-ltd/servers/1/sites/2/deploy";
+  const deploy = (client: ForgeClient) =>
+    client.request("POST", DEPLOY_PATH, { branch: "main" });
+
+  it("reports the method, the target and the body the code constructed", async () => {
+    const forge = fakeFetch({ body: {} });
+    const client = new ForgeClient({ token: TOKEN, fetchImpl: forge.fetchImpl });
+
+    expect(await attemptWrite(forge, () => deploy(client))).toEqual({
+      method: "POST",
+      url: `${FORGE_API_BASE}${DEPLOY_PATH}`,
+      body: { branch: "main" },
+    });
+
+    // Attempted, never answered: the refusal is what the assertion above read.
+    expect(servedCalls()).toEqual([]);
+    expect(attemptedCalls().map((call) => call.method)).toContain("POST");
+  });
+
+  /**
+   * The assertion has to be able to FAIL, or it is decoration.
+   *
+   * Each of the three is a different way for a write tool to be wrong — the wrong
+   * verb, the wrong resource, the wrong payload — and the body is the one the ledger
+   * could not see at all before this issue: a tool that posted the right path with
+   * nothing in it passed an assertion on `{ url, method }` alone.
+   */
+  it("catches a wrong method, a wrong path and a wrong body", async () => {
+    const forge = fakeFetch({ body: {} });
+    const client = new ForgeClient({ token: TOKEN, fetchImpl: forge.fetchImpl });
+    const write = await attemptWrite(forge, () => deploy(client));
+
+    const right = {
+      method: "POST",
+      url: `${FORGE_API_BASE}${DEPLOY_PATH}`,
+      body: { branch: "main" },
+    };
+
+    expect(() => expect(write).toEqual({ ...right, method: "PUT" })).toThrow();
+    expect(() =>
+      expect(write).toEqual({
+        ...right,
+        url: `${FORGE_API_BASE}/orgs/zenosyne-ltd/servers/1/sites/3/deploy`,
+      }),
+    ).toThrow();
+    expect(() =>
+      expect(write).toEqual({ ...right, body: { branch: "production" } }),
+    ).toThrow();
+    expect(() => expect(write).toEqual({ ...right, body: undefined })).toThrow();
+
+    // And passes on the request that was actually made, so the three failures above
+    // are about the expectation and not about a helper that refuses everything.
+    expect(write).toEqual(right);
+  });
+
+  it("insists on exactly one attempted write, so a tool that sends two is not read as one", async () => {
+    const forge = fakeFetch({ body: {} });
+    const client = new ForgeClient({ token: TOKEN, fetchImpl: forge.fetchImpl });
+
+    expect(() => writeAttempt(forge)).toThrow(
+      /Expected exactly one write attempt/,
+    );
+
+    await deploy(client).catch(() => undefined);
+    await client
+      .request("POST", "/orgs/zenosyne-ltd/servers/1/reboot")
+      .catch(() => undefined);
+
+    expect(() => writeAttempt(forge)).toThrow(/saw 2/);
+  });
+
+  it("refuses to read the attempt off a fake that answers writes", () => {
+    const forge = fakeFetchServingWrite(
+      WRITE_IS_SERVED_ON_PURPOSE,
+      "a 202 the deploy tool has to read back",
+      { body: { data: {} }, status: 202 },
+    );
+
+    expect(() => writeAttempt(forge)).toThrow(UnsanctionedWriteError);
+  });
+
+  /**
+   * The exception, and the two things it exists for.
+   *
+   * A refused attempt cannot produce a RESPONSE, so `202 Accepted` handling and the
+   * 403/404/422 mapping on a write path are unreachable by the pattern above. One
+   * named helper answers those, opted into at the call site, and nothing it serves
+   * leaves the process.
+   */
+  it("serves a 202 to the test that asked for one, and the client reads it", async () => {
+    const forge = fakeFetchServingWrite(
+      WRITE_IS_SERVED_ON_PURPOSE,
+      "202 Accepted is a response, and no refused attempt can produce one",
+      { body: { data: { status: "queued" } }, status: 202 },
+    );
+    const client = new ForgeClient({ token: TOKEN, fetchImpl: forge.fetchImpl });
+
+    await expect(deploy(client)).resolves.toEqual({
+      data: { status: "queued" },
+    });
+
+    expect(forge.calls).toEqual([
+      {
+        method: "POST",
+        url: `${FORGE_API_BASE}${DEPLOY_PATH}`,
+        body: { branch: "main" },
+      },
+    ]);
+
+    // Recorded as served — the ledger stays honest about what was answered — and
+    // recorded as sanctioned, which is the only reason this test's after-each passes.
+    // Twice, because both layers record it: the fake seam that answered it and the
+    // `ForgeClient.prototype.request` wrapper above it. Both are sanctioned, which is
+    // the point — excusing only one of the two would still fail the check below.
+    expect(servedCalls().map((call) => call.method)).toEqual(["POST", "POST"]);
+    expect(sanctionedServedWrites()).toHaveLength(2);
+    expect(unsanctionedWrites()).toEqual([]);
+  });
+
+  it("serves 403, 404 and 422 so the write-path error mapping can be exercised", async () => {
+    const statuses = [403, 404, 422];
+    const forge = fakeFetchServingWrite(
+      WRITE_IS_SERVED_ON_PURPOSE,
+      "write-path error mapping needs a failing response, not a refusal",
+      (_call, index) => ({
+        body: { message: "upstream said no" },
+        status: statuses[index] ?? 500,
+      }),
+    );
+    const client = new ForgeClient({ token: TOKEN, fetchImpl: forge.fetchImpl });
+
+    for (const status of statuses) {
+      const error = await deploy(client).then(
+        () => undefined,
+        (thrown: unknown) => thrown as ForgeError,
+      );
+
+      expect(error).toBeInstanceOf(ForgeError);
+      expect(error?.status).toBe(status);
+      expect(error?.message).toContain(`(${status})`);
+      expect(error?.message).toContain("upstream said no");
+    }
+
+    // 404 names the path it could not find, which is the one branch that does.
+    expect(unsanctionedWrites()).toEqual([]);
+  });
+
+  it("refuses to build a write-serving fake without the opt-in at the call site", () => {
+    const reply = { body: {}, status: 202 };
+    // Both of these need `as never` to compile at all: the parameter is typed as the
+    // `unique symbol` itself, so TypeScript refuses every other value — including a
+    // freshly made symbol with the identical description. The opt-in is enforced
+    // twice, by the compiler for anyone writing a test and at run time by the check
+    // these assertions are about, and the casts are how the run-time half is reached.
+    const forged = Symbol(
+      "forge-mcp test harness: this test is allowed a canned response to a write",
+    );
+
+    expect(() =>
+      fakeFetchServingWrite(
+        undefined as never,
+        "a reason long enough to pass the length check",
+        reply,
+      ),
+    ).toThrow(UnsanctionedWriteError);
+
+    // A symbol with the same DESCRIPTION is a different symbol: the opt-in cannot be
+    // reproduced by copying the text out of this file or out of an error message.
+    expect(() =>
+      fakeFetchServingWrite(
+        forged as never,
+        "a reason long enough to pass",
+        reply,
+      ),
+    ).toThrow(UnsanctionedWriteError);
+
+    // And the reason is not optional either.
+    expect(() =>
+      fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, "  ", reply),
+    ).toThrow(UnsanctionedWriteError);
+  });
+
+  it("does not widen the network guard: a client with no fetchImpl still cannot POST", async () => {
+    // The sanctioned helper answers from inside the harness; it is not a route out.
+    // A write through the UNINJECTED client — the mistake that actually happens —
+    // still meets the network guard, which this issue did not touch.
+    const client = new ForgeClient({
+      token: TOKEN,
+      baseUrl: "http://127.0.0.1:1",
+    });
+
+    await expect(
+      client.request("POST", "/orgs/zenosyne-ltd/servers/1/reboot", {}),
+    ).rejects.toBeInstanceOf(NetworkAccessError);
+
+    expect(networkGuardInstalled()).toBe(true);
+    expect(servedCalls()).toEqual([]);
+  });
+
+  /**
+   * The second lock, unrelaxed.
+   *
+   * Relaxing the after-each check for ONE named helper must not relax it generally,
+   * so this test does both things at once: it serves a sanctioned write, and then has
+   * a hand-rolled `fetchImpl` answer a POST with no opt-in at all. Only the second one
+   * may be reported — a sanction that spread to the whole test would be a mode, which
+   * is exactly what this design refuses.
+   */
+  it("still catches a write served outside the sanctioned helper, in the very test that used it", async () => {
+    const forge = fakeFetchServingWrite(
+      WRITE_IS_SERVED_ON_PURPOSE,
+      "the sanctioned half of this demonstration",
+      { body: { data: {} }, status: 202 },
+    );
+    await new ForgeClient({ token: TOKEN, fetchImpl: forge.fetchImpl }).request(
+      "POST",
+      "/orgs/zenosyne-ltd/sanctioned",
+    );
+
+    expect(unsanctionedWrites()).toEqual([]);
+
+    const handRolled = (async () =>
+      new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+    await new ForgeClient({ token: TOKEN, fetchImpl: handRolled }).request(
+      "POST",
+      "/orgs/zenosyne-ltd/hand-rolled",
+    );
+
+    expect(
+      unsanctionedWrites().map((call) => `${call.method} ${call.url}`),
+    ).toEqual(["POST /orgs/zenosyne-ltd/hand-rolled"]);
+
+    // The after-each check reads that same list and would fail THIS test on the
+    // hand-rolled write, which is the proof wanted. Clearing it is what keeps the
+    // demonstration from failing the demonstration — one of the three places in the
+    // suite that may do this, and all three are named in test/README.md.
+    resetCallLedger();
+  });
+
+  /**
+   * The same lock under concurrency, which is where the first version of it broke.
+   *
+   * The client wrapper records its own call for every request, and has to decide
+   * whether ITS call was the one the sanctioned fake answered. It used to answer that
+   * by counting sanctioned writes of the same method across its own in-flight window —
+   * a match on shape, not identity. Two overlapping POSTs were enough: the hand-rolled
+   * one was excused by the sanctioned one's mark, and because nothing else records a
+   * hand-rolled write it disappeared from `unsanctionedWrites()` completely and the
+   * after-each check passed on a test that served a write nobody sanctioned.
+   *
+   * `trackClientRequest()` carries a token per request instead, and the fake marks the
+   * token of the request it is answering. This test is that bug's regression: it fails
+   * against the counting version, with `unsanctionedWrites()` coming back empty.
+   */
+  it("does not excuse a hand-rolled write merely because a sanctioned one overlapped it", async () => {
+    const sanctionedFake = fakeFetchServingWrite(
+      WRITE_IS_SERVED_ON_PURPOSE,
+      "the sanctioned half of a concurrency check",
+      { body: { data: {} }, status: 202 },
+    );
+    const handRolled = (async () =>
+      new Response(JSON.stringify({ data: {} }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    // Started first and still in flight when the sanctioned write is served, which is
+    // the interleaving the counting version got wrong. Same method, deliberately.
+    await Promise.all([
+      new ForgeClient({ token: TOKEN, fetchImpl: handRolled }).request(
+        "POST",
+        "/orgs/zenosyne-ltd/hand-rolled",
+      ),
+      new ForgeClient({
+        token: TOKEN,
+        fetchImpl: sanctionedFake.fetchImpl,
+      }).request("POST", "/orgs/zenosyne-ltd/sanctioned"),
+    ]);
+
+    expect(
+      unsanctionedWrites().map((call) => `${call.method} ${call.url}`),
+    ).toEqual(["POST /orgs/zenosyne-ltd/hand-rolled"]);
+
+    // As above: this test deliberately gets an unsanctioned write answered to prove
+    // the lock reports it, and must clear the evidence or fail its own after-each.
+    resetCallLedger();
+  });
+
+  /**
+   * The opt-in belongs to a test, not to a file.
+   *
+   * The consent token is only a call-site opt-in if the call site is inside the test
+   * that serves the write. A fake keeps its sanction in a closure, so one construction
+   * at module scope or in `beforeAll` armed every test in the file — three tests in a
+   * row served writes with no opt-in of their own and `unsanctionedWrites()` stayed
+   * empty. The sanction now carries the ledger epoch it was built in, and
+   * `resetCallLedger()` ends that epoch before every test.
+   */
+  it("refuses to serve a write from a fake built outside the test that uses it", async () => {
+    const fromModuleScope = new ForgeClient({
+      token: TOKEN,
+      fetchImpl: servingFakeBuiltAtModuleScope.fetchImpl,
+    });
+    await expect(
+      fromModuleScope.request("POST", "/orgs/zenosyne-ltd/armed-for-the-file"),
+    ).rejects.toBeInstanceOf(UnsanctionedWriteError);
+
+    expect(servingFakeBuiltInBeforeAll).not.toBeNull();
+    const fromBeforeAll = new ForgeClient({
+      token: TOKEN,
+      fetchImpl: (servingFakeBuiltInBeforeAll as FakeFetch).fetchImpl,
+    });
+    const error = await fromBeforeAll
+      .request("POST", "/orgs/zenosyne-ltd/armed-in-before-all")
+      .then(
+        () => undefined,
+        (thrown: unknown) => thrown as Error,
+      );
+
+    expect(error).toBeInstanceOf(UnsanctionedWriteError);
+    expect(error?.message).toContain("built in a PREVIOUS test");
+
+    // Refused, so nothing was served and nothing has to be cleared.
+    expect(servedCalls()).toEqual([]);
+    expect(unsanctionedWrites()).toEqual([]);
+  });
+
+  it("refuses the same stale fake in every later test, not merely the first", async () => {
+    // The licence is spent, not merely late: a file armed at module scope would
+    // otherwise be armed again for whichever test ran second.
+    const client = new ForgeClient({
+      token: TOKEN,
+      fetchImpl: servingFakeBuiltAtModuleScope.fetchImpl,
+    });
+
+    await expect(
+      client.request("POST", "/orgs/zenosyne-ltd/still-armed"),
+    ).rejects.toBeInstanceOf(UnsanctionedWriteError);
+    expect(servedCalls()).toEqual([]);
+  });
+
+  it("still serves a GET from a fake whose sanction is spent, which is not what expired", async () => {
+    const client = new ForgeClient({
+      token: TOKEN,
+      fetchImpl: servingFakeBuiltAtModuleScope.fetchImpl,
+    });
+
+    await expect(client.request("GET", "/orgs/zenosyne-ltd")).resolves.toEqual({
+      data: {},
+    });
   });
 });
 

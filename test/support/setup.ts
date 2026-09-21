@@ -11,11 +11,19 @@
  *    after every test — so a test that reaches the real Forge API through `fetch` fails
  *    by name instead of passing against a live account. It is a `fetch`-level guard:
  *    `node:http` is a different door and this does not lock it.
- * 2. **No writes through the two seams.** Every call that was actually answered by
- *    `fakeFetch` or issued through `ForgeClient` is inspected after each test, and a
- *    non-GET among them fails the test that made it. `fakeFetch` already refuses one at
- *    the seam; the client wrapper is the independent second lock, so removing either
- *    one on its own does not open the door.
+ * 2. **No write is ever sent, and a write is answered only where a test said so.**
+ *    Every call that was actually answered by `fakeFetch` or issued through
+ *    `ForgeClient` is inspected after each test, and a non-GET among them fails the
+ *    test that made it — unless it is one `fakeFetchServingWrite()` answered, which a
+ *    test opts into by name at the call site for the two things an attempt-assertion
+ *    cannot reach: a `202 Accepted` the tool reads, and write-path error mapping.
+ *    Nothing leaves the process either way; the reply is built in the harness.
+ *    `fakeFetch` still refuses a write at the seam; the client wrapper is still the
+ *    independent second lock, and it excuses only the request the sanctioned fake told
+ *    it (by an `AsyncLocalStorage` token, not by method or timing) it had answered — so
+ *    a write answered by a hand-rolled `fetchImpl`, in any test and even concurrently
+ *    with a sanctioned one, still fails it. A sanctioned fake's licence also ends with
+ *    the test that built it, which is what `resetCallLedger()` below moves on.
  *
  * Neither is a sandbox, and neither tries to be. See test/README.md, "What these guards
  * are for": they catch the honest mistake — the client built with no `fetchImpl`, the
@@ -52,7 +60,7 @@ import {
   clientWriteLedgerInstalled,
   installClientWriteLedger,
 } from "./client-ledger.js";
-import { resetCallLedger, servedCalls } from "./fake-fetch.js";
+import { resetCallLedger, unsanctionedWrites } from "./fake-fetch.js";
 import { installNetworkGuard, networkGuardInstalled } from "./network-guard.js";
 
 // Armed at import time — before the test file, its module scope and its `beforeAll`.
@@ -68,12 +76,14 @@ beforeEach(() => {
 afterEach(() => {
   const test = expect.getState().currentTestName ?? "<unknown test>";
 
-  const writes = servedCalls().filter((call) => call.method !== "GET");
+  const writes = unsanctionedWrites();
   expect(
     writes,
-    `"${test}" was served ${writes.length} non-GET request(s): ` +
-      `${writes.map((c) => `${c.method} ${c.url}`).join(", ")}. ` +
-      `Tests are read-only — see test/README.md.`,
+    `"${test}" was served ${writes.length} non-GET request(s) that no test opted ` +
+      `into: ${writes.map((c) => `${c.method} ${c.url}`).join(", ")}. ` +
+      `A write is asserted by its attempt — attemptWrite() — and is answered only ` +
+      `by fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, …) at the call site. ` +
+      `See test/README.md.`,
   ).toEqual([]);
 
   expect(
