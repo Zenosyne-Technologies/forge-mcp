@@ -18,7 +18,7 @@ related:
   - "[[organization-resolution]]"
   - "[[error-rendering]]"
 created: 2026-09-03
-updated: 2026-09-07
+updated: 2026-09-22
 ---
 
 # The read-tool contract
@@ -69,7 +69,7 @@ The decision is to drop it entirely rather than project it: nothing reads `inclu
 
 ## `get_deployments`: history, projected the same way as everything else
 
-`get_deployments` (`src/tools/sites.ts`) reads `GET /orgs/{org}/servers/{server}/sites/{site}/deployments`, paginated exactly like `list_servers`/`list_sites` through the same `pageShape`/`readPageArgs`/`paginate`/`fitBudget` machinery. `projectDeployment` builds `DeploymentView` by whitelist, same as `projectServer`/`projectSite`: `id`, `status`, `type`, a nested `commit` object (`hash`, `author`, `message`, `branch` — never omitted, only null when Forge's own `commit` is null or absent, so a caller reads "unknown commit" from four null values rather than having to branch on the shape first), and four timestamps. The commit `message` goes through the flat `text` coercer and `neutraliseUpstreamText`, not the script rule below — a commit message can legitimately span lines, but this is a fifty-row listing, and the one place a multi-line value is worth the risk of painted rows and forged output-end markers is a single-value detail tool, not a page of them.
+`get_deployments` (`src/tools/sites.ts`) reads `GET /orgs/{org}/servers/{server}/sites/{site}/deployments`, paginated exactly like `list_servers`/`list_sites` through the same `pageShape`/`readPageArgs`/`pagedList`/`fitBudget` machinery. `projectDeployment` builds `DeploymentView` by whitelist, same as `projectServer`/`projectSite`: `id`, `status`, `type`, a nested `commit` object (`hash`, `author`, `message`, `branch` — never omitted, only null when Forge's own `commit` is null or absent, so a caller reads "unknown commit" from four null values rather than having to branch on the shape first), and four timestamps. The commit `message` goes through the flat `text` coercer and `neutraliseUpstreamText`, not the script rule below — a commit message can legitimately span lines, but this is a fifty-row listing, and the one place a multi-line value is worth the risk of painted rows and forged output-end markers is a single-value detail tool, not a page of them.
 
 `get_deployments` takes both a `server_id` and a `site_id` — the only tool in this registry that takes two path segments — because a deployment is scoped to a site, and this endpoint nests that site under its server (unlike `get_site`, which needs no server id at all). Both are validated by `requirePathSegment` before either reaches the URL.
 
@@ -93,10 +93,10 @@ A read tool that quietly returns something other than what it was asked for is w
 
 `pageShape` (`src/tools/common.ts`) is the two arguments every list tool takes: `page_size` (`MIN_PAGE_SIZE`–`MAX_PAGE_SIZE`, i.e. 1–100, default `DEFAULT_PAGE_SIZE` = 50) and `cursor`. `readPageArgs` validates both before any URL is built — a non-integer or out-of-range `page_size`, or a cursor that fails `CURSOR_PATTERN` (Laravel's URL-safe base64 alphabet, 1–512 characters), throws a `ForgeError` that never echoes the rejected value back, for the same reason `requirePathSegment` doesn't: a rejected argument is where hostile text would be planted to get itself replayed into the transcript.
 
-`withPageQuery` appends `page[size]` / `page[cursor]` to the path. `paginate()` then reconciles three things a caller was never told to compare on its own:
+`withPageQuery` appends `page[size]` / `page[cursor]` to the path. `pagedList()` then reconciles three things a caller was never told to compare on its own:
 
 1. **Forge can ignore `page_size`.** If `rows.length > page.pageSize`, only the first `page.pageSize` are kept and a note says how many were dropped — `next_cursor`, where present, continues after the FULL upstream response, so dropped rows are not reachable by paging again.
-2. **Row count is not result size.** `fitBudget()` then fits the clamped rows to `MAX_RESULT_CHARS` (60,000 characters, measured on each row's serialised form so JSON escaping counts toward the budget rather than hiding under it), taking rows in order and always keeping at least the first one — an empty page would hand an upstream payload a way to answer any question with nothing. Rows withheld this way get their own note, worded identically to the drop note above.
+2. **Row count is not result size.** `fitBudget()` then fits the clamped rows to `MAX_RESULT_CHARS` (60,000 characters), measured not per row but on `emittedForm(result)` — the exact `JSON.stringify(result, null, 2)` rendering `src/index.ts` sends — over the whole assembled result (the `data_notice` envelope, the rows, `notes` and `next_cursor` all included), so JSON escaping and pretty-printed indentation count toward the budget rather than hiding under it. When the full candidate page does not fit, `fitBudget` binary-searches over row-count prefixes of the already-clamped rows rather than measuring each one — one measurement in the overwhelming case where the whole page fits, about seven more only when it does not — always keeping at least the first row whatever it costs: an empty page would hand an upstream payload a way to answer any question with nothing. Rows withheld this way get their own note, worded identically to the drop note above.
 3. **`has_more: true` with `next_cursor: null`** — Forge's meta says more rows exist but this server received no usable cursor for them — gets a third, explicit note rather than being left as a pair of fields whose combination a model was never told to compare.
 
 `has_more` in the returned `PageInfo` is `upstream.has_more || dropped > 0 || withheld > 0`: once rows are held back, more rows certainly remain whatever Forge's own `meta` claimed, independent of what Forge said. `notes` is empty on the ordinary page — the common case — so its presence is itself the signal.
