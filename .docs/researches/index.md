@@ -6,7 +6,7 @@ summary: What investigations established — plan-validation and solution-resear
 keywords: [index, research, investigation, findings, options]
 level: planning
 created: 2026-09-02
-updated: 2026-09-02
+updated: 2026-09-21
 ---
 
 # `.docs/researches/`
@@ -19,3 +19,4 @@ Every document here carries a YAML header and a row in the table below; nothing 
 
 | item | what it covers | status | updated |
 |---|---|---|---|
+| [Deployment-state reset and write-call semantics](deployment-state-and-write-semantics.md) | What the deployment-state reset endpoint actually does, why four of the five write endpoints are asynchronous, and why the narrower deployment-status endpoint is not worth a tool of its own. | active | 2026-09-21 |
