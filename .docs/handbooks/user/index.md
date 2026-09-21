@@ -6,7 +6,7 @@ summary: The table of contents for one handbook audience — every page in this 
 keywords: [handbook, index, pages, audience]
 level: project
 created: 2026-09-02
-updated: 2026-09-02
+updated: 2026-09-22
 ---
 
 # Handbook Index
@@ -19,3 +19,4 @@ updated: 2026-09-02
 
 | item | sources | what it covers | status | updated |
 |---|---|---|---|---|
+| [servers-sites-and-deployments](servers-sites-and-deployments.md) | `src/tools/servers.ts`, `src/tools/sites.ts`, `src/tools/common.ts`, `src/upstream-text.ts` | What you can ask about your servers, sites and deployments through list_servers, get_server, get_server_status, list_sites, get_site, get_deployments and get_deployment_script — what comes back, how to get more results, what is deliberately never shown, why a name can look different, and how to tell whether a shown deployment script is exact. | active | 2026-09-22 |
