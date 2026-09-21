@@ -133,9 +133,13 @@ function scriptResponse(
 const SITE_ARGS = { server_id: "1001", site_id: "5001" } as const;
 
 describe("registration — what tools/list advertises", () => {
-  it("registers the whole read surface, in walk order", () => {
-    // Stage 2 closes here: servers, one server, its health, its sites, one site,
-    // that site's deployment history, and the script the next deploy will run.
+  it("registers the whole surface, reads first, in walk order", () => {
+    // The read surface closed at stage 2: servers, one server, its health, its
+    // sites, one site, that site's deployment history, and the script the next
+    // deploy will run. Stage 3 appends the writes after them, in the order
+    // `src/tools/index.ts` explains — the two deployment writes together, the
+    // reboot last as the coarsest. `write-tools.test.ts` owns what those three DO;
+    // this assertion owns that they are here, in this order, and nothing else is.
     expect(tools.map((t) => t.name)).toEqual([
       "list_servers",
       "get_server",
@@ -144,6 +148,9 @@ describe("registration — what tools/list advertises", () => {
       "get_site",
       "get_deployments",
       "get_deployment_script",
+      "deploy_site",
+      "reset_deployment_state",
+      "reboot_server",
     ]);
   });
 

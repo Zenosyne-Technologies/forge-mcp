@@ -80,27 +80,70 @@ function textOf(result: unknown): string {
 }
 
 describe("tools/list over the protocol", () => {
+  /** The reads, in the order the registry lists them. */
+  const READ_TOOLS = [
+    "list_servers",
+    "get_server",
+    "get_server_status",
+    "list_sites",
+    "get_site",
+    "get_deployments",
+    "get_deployment_script",
+  ];
+
+  /** The writes, in the order the registry lists them, after the reads. */
+  const WRITE_TOOLS = ["deploy_site", "reset_deployment_state", "reboot_server"];
+
   it("advertises every read tool with readOnlyHint: true", async () => {
     const client = await connectedClient(fakeFetch({ body: {} }));
 
     const listed = await client.listTools();
     const names = listed.tools.map((t) => t.name);
 
-    expect(names).toEqual([
-      "list_servers",
-      "get_server",
-      "get_server_status",
-      "list_sites",
-      "get_site",
-      "get_deployments",
-      "get_deployment_script",
-    ]);
-    for (const name of names) {
+    expect(names).toEqual([...READ_TOOLS, ...WRITE_TOOLS]);
+    for (const name of READ_TOOLS) {
       const advertised = listed.tools.find((t) => t.name === name);
       expect(advertised?.annotations?.readOnlyHint).toBe(true);
       expect(advertised?.annotations?.destructiveHint).toBe(false);
       expect(advertised?.description).toBeTruthy();
     }
+  });
+
+  /**
+   * The annotations are the machine-readable half of "this one mutates production",
+   * and a client reads them off the wire rather than out of `src/tools/index.ts`.
+   * A zod shape the SDK cannot convert or an annotation it drops would leave a model
+   * unable to tell `deploy_site` from `get_deployments` — so the three writes are
+   * asserted here, through the protocol, as the reads above always have been.
+   */
+  it("advertises every write tool as destructive and not read-only", async () => {
+    const client = await connectedClient(fakeFetch({ body: {} }));
+
+    const listed = await client.listTools();
+
+    for (const name of WRITE_TOOLS) {
+      const advertised = listed.tools.find((t) => t.name === name);
+      expect(advertised, `${name} is not advertised`).toBeDefined();
+      expect(advertised?.annotations?.readOnlyHint).toBe(false);
+      expect(advertised?.annotations?.destructiveHint).toBe(true);
+      expect(advertised?.annotations?.idempotentHint).toBe(false);
+      expect(advertised?.description).toBeTruthy();
+    }
+  });
+
+  it("publishes no argument on reboot_server that could choose a server action", async () => {
+    const client = await connectedClient(fakeFetch({ body: {} }));
+
+    const listed = await client.listTools();
+    const reboot = listed.tools.find((t) => t.name === "reboot_server");
+
+    // On the wire, not merely in the registry. `ServerAction` is an enum of
+    // "reboot" and "power-cycle"; a model can only send what it is offered, and it
+    // is offered a server id and nothing else.
+    expect(Object.keys(reboot?.inputSchema.properties ?? {})).toEqual([
+      "server_id",
+    ]);
+    expect(reboot?.inputSchema.required).toEqual(["server_id"]);
   });
 
   it("publishes the paging arguments in the advertised input schema", async () => {
