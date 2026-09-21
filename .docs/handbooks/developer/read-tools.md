@@ -3,7 +3,7 @@ doc: The read-tool contract
 type: handbook
 status: active
 summary: The whitelist projection and its shared visible-text allowlist, cursor pagination, total-output budget and malformed-response guards shared by every read tool — how ServerView/SiteView/DeploymentView differ from Forge's own attribute shapes, how get_server_status derives a strict subset of ServerView, why get_site drops the JSON:API compound document's `included` side-load entirely, and why get_deployment_script alone keeps line breaks and reports when its result is not byte-for-byte what Forge sent.
-keywords: [tools, projection, whitelist, pagination, cursor, budget, annotations, readOnlyHint, ServerView, SiteView, ServerStatusView, DeploymentView, DeploymentScriptView, list_servers, get_server, get_server_status, list_sites, get_site, get_deployments, get_deployment_script, included, compound document, neutraliseUpstreamText, neutraliseUpstreamScript, scriptText, altered, allowlist]
+keywords: [tools, projection, whitelist, pagination, cursor, budget, annotations, readOnlyHint, ServerView, SiteView, ServerStatusView, DeploymentView, DeploymentScriptView, list_servers, get_server, get_server_status, list_sites, get_site, get_deployments, get_deployment_script, included, compound document, scriptText, altered]
 level: code
 audience: developer
 module: read tools
@@ -17,6 +17,7 @@ sources:
 related:
   - "[[organization-resolution]]"
   - "[[error-rendering]]"
+  - "[[upstream-text]]"
 created: 2026-09-03
 updated: 2026-09-22
 ---
@@ -35,7 +36,7 @@ All seven tools carry `readOnlyHint: true`, `destructiveHint: false`, `idempoten
 
 `projectServer` and `projectSite` each copy named fields from `resource.attributes` through a coercer (`text`, `url`, `flag`, `whole`, `textList` — `src/tools/common.ts`); nothing about Forge's response is passed through structurally. An attribute Forge adds later reaches no tool output because nothing copies it — there is no denylist to update. `record()` also refuses to treat an array or a primitive as a resource, so a malformed `attributes` degrades to `{}` rather than a thrown type error inside a tool handler.
 
-`text` and `url` also run every value through `neutraliseUpstreamText` (`src/upstream-text.ts`) before bounding it — the same shared allowlist [[error-rendering]] applies to a quoted Forge error, extended here to the far larger surface of an ordinary listing (tens of thousands of characters across a page, against two hundred on an error). A server name, a site domain, a git branch survive as letters, digits, punctuation, symbols and marks; a character the allowlist denies is deleted if it drew nothing on screen or turned into a single space if it occupied width. See [[error-rendering]] for why the rule is an allowlist and what it costs.
+`text` and `url` also run every value through `neutraliseUpstreamText` (`src/upstream-text.ts`, see [[upstream-text]] for the rule itself) before bounding it — the same shared rule [[error-rendering]] applies to a quoted Forge error, extended here to the far larger surface of an ordinary listing: tens of thousands of characters across a page, against two hundred on an error.
 
 Six fields are withheld by the same mechanism, deliberately: `local_public_key` and `credential_id` (server credential material), `identifier` (provider bookkeeping an agent cannot act on), `deployment_url` (the deploy-trigger secret — anyone holding it can deploy the site), and `deployment_script` / `shared_paths` (unbounded operator-authored blobs that belong to a future single-site tool, not a fifty-row listing).
 
@@ -77,7 +78,7 @@ The decision is to drop it entirely rather than project it: nothing reads `inclu
 
 Every other value in this registry is flattened to one line by `neutraliseUpstreamText`: a server name, a site domain, a commit message have no legitimate reason to carry a newline, so one is treated as an attempt to paint structure the reader cannot see coming. A deployment script breaks that assumption on purpose — its line structure and its indentation ARE its content. Collapsing a script's whitespace does not merely make it ugly; it makes it a different, unreadable claim about what runs: a heredoc's indentation is the file being written, a Python body's indentation is its syntax, `awk -F'  '` is not the same command as `awk -F' '`, and a five-line deploy script run together on one line cannot be told apart from a single compound command.
 
-So `src/upstream-text.ts` carries a second function built from the same allowlist rather than a second, independent rule: `neutraliseUpstreamScript` spares exactly `SCRIPT_SPARED` (space, tab, line feed — `" \t\n"`) beyond what `neutraliseUpstreamText` spares, and denies everything the flat rule denies, identically. `ALLOWED_VISIBLE_CLASSES` is exported and both denial patterns are built from it, precisely so the two cannot drift into two allowlists the moment one is edited; `test/upstream-text.test.ts` sweeps all 1,114,112 Unicode code points and asserts the two functions agree everywhere outside `SCRIPT_SPARED`, rather than trusting the module comment's claim about it. A first attempt at the script rule spared only the line feed and still collapsed horizontal whitespace — which silently corrupted exactly the cases above and reported nothing wrong. The two functions differ on three code points and three only: U+0009, U+000A, and U+0020 (already spared by the flat rule too).
+So `src/upstream-text.ts` carries a second function built from the same allowlist rather than a second, independent rule: `neutraliseUpstreamScript`. See [[upstream-text]] for what it spares beyond the flat rule, why, and how that stays provably in sync with `neutraliseUpstreamText`.
 
 `scriptText` (`src/tools/common.ts`) is the coercer built on top: `neutraliseUpstreamScript` first, then `boundToLength` against `MAX_SCRIPT_CHARS` (20,000 characters — generous against any real deploy script, capped well below what a compromised account could try to spend) with the cut landing on the last line break rather than mid-command, so a truncated result never hands back `php artisan mig` looking like a complete instruction. `projectDeploymentScript` builds `DeploymentScriptView` (`content`, `auto_source`, `line_count`, `truncated`, `altered`) from it. Only `content` and `auto_source` come from `DeploymentScriptAttributes` (`src/types.ts`); `line_count`, `truncated` and `altered` are derived by this server, not by Forge.
 
@@ -85,7 +86,7 @@ Because a script's content can legitimately contain a line that looks exactly li
 
 ## Alteration reporting: `altered`, and the two notes it triggers
 
-A read tool that quietly returns something other than what it was asked for is worse than one that says so, and nowhere is that more true than the one tool whose entire job is showing an operator what will run. `ScriptText.altered` (`src/tools/common.ts`) is set whenever the neutralised result is not byte-for-byte identical to the string Forge sent, for any reason other than the length cap — an invisible character deleted, a denied character replaced with a space, a CRLF folded to LF, an NFC composition, the outer trim. The comparison is made once, inside `scriptText`, against both the exact input and the exact output, rather than inferred later from the content; nothing downstream re-derives it.
+A read tool that quietly returns something other than what it was asked for is worse than one that says so, and nowhere is that more true than the one tool whose entire job is showing an operator what will run. `ScriptText.altered` (`src/tools/common.ts`) is set whenever the neutralised result is not byte-for-byte identical to the string Forge sent, for any reason other than the length cap — see [[upstream-text]] for what those reasons are. The comparison is made once, inside `scriptText`, against both the exact input and the exact output, rather than inferred later from the content; nothing downstream re-derives it.
 
 `get_deployment_script`'s handler turns `truncated` and `altered` into two independently-triggered, human-readable lines in `notes` — the same "a shortened or changed result must never be able to read as a complete, faithful one" principle the pagination notes already enforce for a clamped or budget-cut page. The truncation note names which end was cut and states outright that what runs on deploy continues past the last line shown. The alteration note rules out the operator's likely first suspicion by name — line breaks, blank lines, indentation and in-string spacing are exactly as Forge sent them — because what changed is invisible by construction, and the note exists precisely so the reader is not left checking for it.
 
@@ -113,4 +114,5 @@ A read tool that quietly returns something other than what it was asked for is w
 
 - [[organization-resolution]] — every handler calls `ctx.org.slug()` before building a request path; an unsettled resolution failure propagates as a `ForgeError` through the same rendering as any other tool failure.
 - [[error-rendering]] — a thrown `ForgeError` from `requirePathSegment`, `readPageArgs`, `requireList` or `requireResource` reaches `src/index.ts`'s `catch` block and is rendered exactly like an upstream HTTP failure.
+- [[upstream-text]] — the shared allowlist rule behind `text`/`url`/`textList` and behind `scriptText`'s `neutraliseUpstreamScript`, and what each variant costs.
 - `src/tools/index.ts`'s `tools` array is registration order, and registration order is the order a model sees in `tools/list`: `list_servers`, `get_server`, `get_server_status`, `list_sites`, `get_site`, `get_deployments`, `get_deployment_script` — servers before that server's health, then sites before one site by its own id, then a site's deployment history before the script that will run its next one.

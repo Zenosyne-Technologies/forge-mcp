@@ -2,8 +2,8 @@
 doc: Upstream error rendering
 type: handbook
 status: active
-summary: How describeHttpFailure and quoteUpstream turn a Forge HTTP failure into text safe to hand an agent — the upstream token stripped, the text reduced to the shared visible-character allowlist (letters, digits, punctuation, symbols and marks; a zero-width denial is deleted, everything else denied becomes a space), the fragment bounded to 200 characters and labelled as reported data, before the whole message is JSON-quoted onto the tool result.
-keywords: [errors, forge, upstream, prompt-injection, redaction, truncation, quoteUpstream, describeHttpFailure, renderToolFailure, extractMessage, allowlist, neutraliseUpstreamText]
+summary: How describeHttpFailure and quoteUpstream turn a Forge HTTP failure into text safe to hand an agent — the upstream token redacted both before and after the shared upstream-text rule reduces the fragment to visible text, the result bounded to 200 characters and labelled as reported data, before the whole message is JSON-quoted onto the tool result.
+keywords: [errors, forge, upstream, prompt-injection, redaction, truncation, quoteUpstream, describeHttpFailure, renderToolFailure, extractMessage, neutraliseUpstreamText]
 level: code
 audience: developer
 module: error rendering
@@ -14,8 +14,9 @@ sources:
   - src/upstream-text.ts
 related:
   - "[[organization-resolution]]"
+  - "[[upstream-text]]"
 created: 2026-09-02
-updated: 2026-09-03
+updated: 2026-09-22
 ---
 
 # Upstream error rendering
@@ -41,7 +42,7 @@ All three converge on `quoteUpstream` before any of them reach `describeHttpFail
 In order, and in this order because each step depends on the one before it:
 
 1. **Redact the token on the raw text.** `quoteUpstream` takes the caller's API token as a parameter, for the length of the call only — it is passed in, never stored, so no second copy of the credential exists anywhere. Every occurrence in the upstream fragment is replaced with `[redacted]`. This pass runs *before* neutralisation because neutralisation can **break** an occurrence: a denied character that had width becomes a space (bullet 2), so a token carrying one would reach the later pass already split into two pieces that match nothing. Matching is exact-substring, so a pass only fires where the token is contiguous.
-2. **Reduce the fragment to visible text.** This is not a blacklist of characters and is not decided in `src/errors.ts`: `neutraliseUpstreamText` (`src/upstream-text.ts`) applies the one **allowlist** both the error path and the success path share — a character survives only if it is a letter, digit, punctuation, symbol or mark (`\p{L}\p{N}\p{P}\p{S}\p{M}`). The `Cc`/`Cf` blacklist this replaced (`STRUCTURE_CHARS`) is gone; it was incompletable, having missed variation selectors entirely. The two denials are spent differently, matching what the character occupied on screen: **`Default_Ignorable_Code_Point` (plus U+2800) is DELETED** — it drew nothing, so a substituted space would invent a gap no reader saw — while **everything else denied becomes a single SPACE**, because a newline, a tab, an exotic space or an unassigned code point did occupy width and deleting it would fuse two words. The header of `src/upstream-text.ts` records why the allowlist is the load-bearing decision, and what admitting `\p{M}` bought.
+2. **Reduce the fragment to visible text.** This is not decided in `src/errors.ts`: `neutraliseUpstreamText` (`src/upstream-text.ts`) applies the one shared allowlist rule this path and the success path both use to decide what upstream text may reach the agent at all. See [[upstream-text]] for the rule itself — why it is an allowlist, why marks survive, and how the two denials are spent.
 3. **Redact the token again, on the flattened text.** The deletion in bullet 2 can **create** an occurrence the first pass could not see: `<half>` + U+200B + `<half>` (or U+00AD, U+2060, U+034F, U+FE00, U+E0001, U+180E) does not match the raw pass, and deleting the invisible character then reassembles it into a *working* credential. An HTML error page that soft-hyphenates a long unbreakable header value is the accidental version of this, and `readJson` routes non-JSON bodies straight here. Redacting only before the deletion is redacting a string that is not the one emitted. Both passes are load-bearing — removing either one leaks a token — and after this one the emitted text is settled, because truncation only removes trailing characters.
 4. **A quote can't close its own delimiter.** Every `"` becomes `'`, so a fragment can never terminate the quoted string this function wraps it in.
 5. **Collapse whitespace, trim.** Runs of whitespace (including the spaces just introduced) collapse to one, so a quoted fragment is always a single line — this is what makes bullet 2 more than cosmetic.
@@ -65,4 +66,5 @@ The 401/403/404/422/429 branches each carry their own actionable, in-repo-author
 ## Connects to
 
 - [[organization-resolution]] — `OrganizationResolver` never calls `describeHttpFailure` for its own settled verdicts (401/403/malformed/ambiguous/etc. are messages authored entirely in this repository), but an unsettled failure during discovery — a transport error, a timeout, a `429`, a `5xx` — propagates the `ForgeError` `ForgeClient.request()` raised, which did go through this rendering.
+- [[upstream-text]] — the shared allowlist rule `neutraliseUpstreamText` applies here, and what it costs; this page owns only the redact/flatten/redact/bound/label pipeline built around it.
 - `src/tools/index.ts` — every tool handler's thrown `ForgeError` reaches `src/index.ts`'s `catch` block and is rendered the same way regardless of which tool raised it.
