@@ -752,10 +752,10 @@ describe("which allowlists apply is bound to a meaning, not to a spelling", () =
    * snake_case, and `siteId` is not.
    */
   const DEVIANT: Array<[string, Record<string, z.ZodTypeAny>, RegExp]> = [
-    ["siteId", { server_id: z.string(), siteId: z.string() }, /characters an argument name may use/],
-    ["serverId", { serverId: z.string(), site_id: z.string() }, /characters an argument name may use/],
-    ["SITE_ID", { server_id: z.string(), SITE_ID: z.string() }, /characters an argument name may use/],
-    ["a homoglyph site_id", { server_id: z.string(), [HOMOGLYPH_SITE_ID]: z.string() }, /characters an argument name may use/],
+    ["siteId", { server_id: z.string(), siteId: z.string() }, /whose names are not lower-case/],
+    ["serverId", { serverId: z.string(), site_id: z.string() }, /whose names are not lower-case/],
+    ["SITE_ID", { server_id: z.string(), SITE_ID: z.string() }, /whose names are not lower-case/],
+    ["a homoglyph site_id", { server_id: z.string(), [HOMOGLYPH_SITE_ID]: z.string() }, /not the ASCII characters they resemble/],
     ["site", { server_id: z.string(), site: z.string() }, /read as naming a Forge resource/],
     ["site_identifier", { server_id: z.string(), site_identifier: z.string() }, /read as naming a Forge resource/],
     ["siteid", { server_id: z.string(), siteid: z.string() }, /read as naming a Forge resource/],
@@ -792,6 +792,115 @@ describe("which allowlists apply is bound to a meaning, not to a spelling", () =
     // States what is permitted rather than enumerating what is confusable — the
     // answer #26 already reached, for the same reason.
     expect(fault).toContain("cannot be enumerated");
+  });
+
+  it("tells an ASCII name the truth about itself, and nothing about homoglyphs", () => {
+    /*
+     * The message a developer meets at the commonest real fault, and the one this
+     * check most has to get right.
+     *
+     * `siteId` is entirely ASCII: its `I` IS the `I` it looks like. An earlier
+     * version escaped everything outside [a-z0-9_], so the name rendered unchanged
+     * directly above a paragraph asserting that anything printed as \uXXXX is not
+     * the character it resembles — a false statement about the name, in an error
+     * that had just stopped the developer's server from starting.
+     */
+    const fault = scopeVocabularyFault({
+      server_id: z.string(),
+      siteId: z.string(),
+    });
+
+    // Rendered as itself, because it is itself.
+    expect(fault).toContain("siteId");
+    expect(fault).toContain("whose names are not lower-case");
+    expect(fault).toContain("so site_id rather than siteId or SITE_ID");
+
+    // And not one word of the homoglyph paragraph, which is not about this name.
+    expect(fault).not.toContain("\\u");
+    expect(fault).not.toContain("resemble");
+    expect(fault).not.toContain("cannot be enumerated");
+    expect(fault).not.toContain("RENDERS as site_id");
+  });
+
+  it("escapes only what is genuinely not ASCII", () => {
+    // A mixed name: the ASCII half must survive legibly, or the escapes lose the
+    // contrast that makes them mean anything.
+    const fault = scopeVocabularyFault({
+      server_id: z.string(),
+      ["site_іd"]: z.string(),
+    });
+
+    expect(fault).toContain("site_\\u0456d");
+    expect(fault).toContain("not the ASCII characters they resemble");
+  });
+
+  it("leaves ASCII alone even in a name that also carries a homoglyph", () => {
+    /*
+     * The case that makes the restraint load-bearing rather than merely tidy.
+     *
+     * `Sitе_id` has a capital `S` — ASCII, exactly the letter it looks like —
+     * and a Cyrillic `е`, which is not. Escaping everything outside [a-z0-9_]
+     * would print the `S` as S under a sentence saying that what is printed
+     * that way is not the character it resembles, which for the `S` is false. Only
+     * the character the eye cannot be trusted on is escaped.
+     */
+    const fault = scopeVocabularyFault({
+      server_id: z.string(),
+      ["Sitе_id"]: z.string(),
+    });
+
+    expect(fault).toContain("Sit\\u0435_id");
+    expect(fault).not.toContain("\\u0053");
+    expect(fault).toContain("not the ASCII characters they resemble");
+  });
+
+  it("does not advise the developer into a silent exemption", () => {
+    /*
+     * The advice at the end of an addressing fault used to read "Rename the
+     * argument, or teach the gate about it deliberately", which points at
+     * ADDRESSING_ARGUMENTS — where adding a name makes the tool pass this check
+     * while NOTHING constrains the new resource. The escape hatch was a trapdoor,
+     * and the message pointed at it.
+     *
+     * Not hypothetical: a write tool addressing a certificate, a daemon, a database
+     * or a webhook is unregistrable today, so whoever adds one is exactly who reads
+     * this sentence.
+     */
+    const fault = scopeVocabularyFault({
+      server_id: z.string(),
+      site_id: z.string(),
+      certificate_id: z.string(),
+    });
+
+    expect(fault).toContain("certificate_id");
+    // The consequence, named rather than implied: a developer told what the
+    // shortcut costs does not take it by accident.
+    expect(fault).toContain(
+      "exempts it from the allowlists rather than including it in them",
+    );
+    expect(fault).toContain("do NOT resolve this by adding its name");
+    expect(fault).toContain("scoping decision, not a vocabulary addition");
+    // The two acceptable paths, both ending in a decision rather than an edit.
+    expect(fault).toContain("give that resource an allowlist of its own");
+    expect(fault).toContain(
+      "record a deliberate rule for what this server does when an operator's narrowing cannot be honoured",
+    );
+    // And the sentence that used to lead into the bug is gone.
+    expect(fault).not.toContain("teach the gate about it deliberately");
+  });
+
+  it("warns at the addressing set itself, not only in the message", () => {
+    // The message is what someone meets at three in the morning; this is what they
+    // find when they go looking for the set to edit.
+    const source = readFileSync("src/tools/common.ts", "utf8");
+
+    expect(source).toContain(
+      "A NAME ADDED TO THE SET ABOVE IS EXEMPTED FROM THE ALLOWLISTS, NOT INCLUDED IN THEM.",
+    );
+    // The set itself is unchanged: two names, and this round added none.
+    expect(source).toContain(
+      'const ADDRESSING_ARGUMENTS = new Set(["server_id", "site_id"]);',
+    );
   });
 
   it("fails closed for a homoglyph name at the gate as well", () => {

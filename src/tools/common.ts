@@ -926,6 +926,20 @@ function withinAllowlist(name: string, raw: unknown): boolean {
  */
 const ADDRESSING_ARGUMENTS = new Set(["server_id", "site_id"]);
 
+/*
+ * A NAME ADDED TO THE SET ABOVE IS EXEMPTED FROM THE ALLOWLISTS, NOT INCLUDED IN THEM.
+ *
+ * Membership means only "this gate recognises the name", and the two names in it are
+ * recognised because `writeScopeRefusal` goes on to check each against its own
+ * variable. A third — `certificate_id`, `daemon_id`, `database_id`, `webhook_id` —
+ * would pass the vocabulary check and then be checked against nothing at all, which
+ * is precisely the silent exemption this rule was written to make impossible. The
+ * escape hatch is a trapdoor, so it is labelled here as well as in the fault message:
+ * a new kind of identifier is a scoping decision. Give the resource an allowlist of
+ * its own, or record a deliberate rule for what this server does when an operator's
+ * narrowing cannot be honoured, and add the name only as part of that decision.
+ */
+
 /** The argument every write in this server addresses a resource through. */
 const SERVER_ARGUMENT = "server_id";
 
@@ -981,17 +995,43 @@ function readsAsAddressing(key: string): boolean {
 }
 
 /**
+ * Whether a character is one a developer reading the message can trust their eyes on.
+ *
+ * Printable ASCII, and nothing else: a `I` is the `I` it looks like, a Cyrillic
+ * U+0456 is not the `i` it looks like, and a zero-width or control character looks
+ * like nothing at all while still being part of the name.
+ */
+function isPlainAscii(character: string): boolean {
+  const code = character.codePointAt(0) ?? 0;
+  return code >= 0x20 && code <= 0x7e;
+}
+
+/** Whether any part of a name is a character the eye cannot be trusted on. */
+function carriesConfusableCharacters(key: string): boolean {
+  return [...key].some((character) => !isPlainAscii(character));
+}
+
+/**
  * Renders a rejected argument name so a developer can see what is wrong with it.
  *
- * A name that renders as `site_id` and is not `site_id` is exactly the case this
- * message exists for, so the characters that are not permitted are printed as their
- * code points rather than as themselves: `\u0455it\u0435_\u0456d` says in one line
- * what "this is not site_id" could not.
+ * ONLY genuinely non-ASCII characters are escaped, and that restraint is the point.
+ * An earlier version escaped everything outside `[a-z0-9_]`, which left `siteId` —
+ * the commonest real mistake, and the exact bypass this rule was built for —
+ * rendering as `siteId` directly above a paragraph asserting that anything printed
+ * as `\uXXXX` is not the character it resembles. For `siteId` that paragraph is
+ * simply false: its `I` is exactly the ASCII `I` it looks like. A build-stopping
+ * error is the worst place in this codebase to put a false claim, because it is read
+ * by someone whose server will not start and who has no reason to doubt it.
+ *
+ * So a name that is ASCII throughout renders as itself and gets the plain
+ * lower-case clause, and the code-point rendering — `\u0455it\u0435_\u0456d` —
+ * is kept for the case it was written for, where it says in one line what "this is
+ * not site_id" could not.
  */
 function nameForMessage(key: string): string {
   return [...key]
     .map((character) =>
-      /[a-z0-9_]/.test(character)
+      isPlainAscii(character)
         ? character
         : `\\u${(character.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}`,
     )
@@ -1016,19 +1056,28 @@ export function scopeVocabularyFault(
 ): string | undefined {
   const declared = Object.keys(inputSchema);
 
-  // First, because everything after this reasons about the TEXT of a name.
-  const unspellable = declared.filter(
+  // First, because everything after this reasons about the TEXT of a name. The two
+  // branches fault exactly the names `PERMITTED_ARGUMENT_NAME` rejects, split only
+  // by what is true of them: a name carrying a character the eye cannot be trusted
+  // on is a different problem from a name that is merely not lower-case, and one
+  // message covering both had to say something false about one of them.
+  const confusable = declared.filter(carriesConfusableCharacters);
+  if (confusable.length > 0) {
+    return `declares the argument(s) ${confusable.map(nameForMessage).join(", ")}, whose names contain characters that are not the ASCII characters they resemble. Every character printed above as \\uXXXX is one of those: a name that RENDERS as site_id while containing one would read as canonical in review, and would be exempt from FORGE_WRITABLE_SITE_IDS because it is not the string site_id. An argument name is lower-case ASCII letters, digits and underscores only — what is permitted is stated rather than what is confusable, because the set of things that look like an ASCII letter cannot be enumerated. Spell the name in ASCII`;
+  }
+
+  const misspelled = declared.filter(
     (key) => !PERMITTED_ARGUMENT_NAME.test(key),
   );
-  if (unspellable.length > 0) {
-    return `declares the argument(s) ${unspellable.map(nameForMessage).join(", ")}, whose names are not spelled in the characters an argument name may use: lower-case ASCII letters, digits and underscores only. Any character printed above as \\uXXXX is not the ASCII character it may resemble — a name that RENDERS as site_id while containing one would read as canonical in review and be exempt from FORGE_WRITABLE_SITE_IDS. What is permitted is stated rather than what is confusable, because the set of things that look like an ASCII letter cannot be enumerated. Spell the name in ASCII`;
+  if (misspelled.length > 0) {
+    return `declares the argument(s) ${misspelled.join(", ")}, whose names are not lower-case. An argument name in this server is lower-case ASCII letters, digits and underscores only, so site_id rather than siteId or SITE_ID. Spell it in lower snake_case, so that the rule deciding which allowlist applies reads the name the same way a reviewer does`;
   }
 
   const deviant = declared.filter(
     (key) => readsAsAddressing(key) && !ADDRESSING_ARGUMENTS.has(key),
   );
   if (deviant.length > 0) {
-    return `declares the argument(s) ${deviant.join(", ")}, which read as naming a Forge resource but are not ${[...ADDRESSING_ARGUMENTS].join(" or ")}. A write tool must address a server and a site under exactly those names, because that is what decides which of FORGE_WRITABLE_SERVER_IDS and FORGE_WRITABLE_SITE_IDS applies to it — a differently spelled site argument would be silently exempt from the site allowlist. Rename the argument, or teach the gate about it deliberately`;
+    return `declares the argument(s) ${deviant.join(", ")}, which read as naming a Forge resource but are not ${[...ADDRESSING_ARGUMENTS].join(" or ")}. A write tool must address a server and a site under exactly those names, because that is what decides which of FORGE_WRITABLE_SERVER_IDS and FORGE_WRITABLE_SITE_IDS applies to it — a differently spelled site argument would be silently exempt from the site allowlist. If this argument IS a server or a site, spell it that way. If it addresses a DIFFERENT kind of Forge resource — a certificate, a daemon, a database, a webhook — do NOT resolve this by adding its name to this gate's addressing set: that makes the tool pass this check while NOTHING constrains the new resource, which exempts it from the allowlists rather than including it in them, and is the silent exemption this whole rule exists to prevent. A new kind of identifier is a scoping decision, not a vocabulary addition — give that resource an allowlist of its own, or record a deliberate rule for what this server does when an operator's narrowing cannot be honoured — and change this gate only as part of that decision`;
   }
 
   if (!declared.includes(SERVER_ARGUMENT)) {
