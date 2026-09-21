@@ -1,6 +1,7 @@
 import type { ZodRawShape } from "zod";
 import type { ForgeClient } from "../client.js";
 import type { OrganizationResolver } from "../org.js";
+import { writeScopeRefusal } from "./common.js";
 import {
   getServerStatusTool,
   getServerTool,
@@ -63,7 +64,7 @@ export interface ToolDefinition<S extends ZodRawShape = ZodRawShape> {
  * resolves either of them, and the reboot sits last because it is the coarsest thing
  * on this list: it takes down every site on the box, not one site's deployment.
  */
-export const tools: ToolDefinition[] = [
+const registered: ToolDefinition[] = [
   listServersTool,
   getServerTool,
   getServerStatusTool,
@@ -75,3 +76,40 @@ export const tools: ToolDefinition[] = [
   resetDeploymentStateTool,
   rebootServerTool,
 ];
+
+/**
+ * Puts the operator's write scope in front of every tool that is not read-only.
+ *
+ * Here rather than inside each write handler, because a check a handler performs is
+ * a check a handler can be written without. The three tools below were gated
+ * correctly and a fourth, added later, would compile, register, list, pass every
+ * inventory test its author updated — and write. `#42`'s own registry test would
+ * have called it refused, because refusing while writes are off is all a tool has to
+ * do to satisfy that; the ONE thing it would not have done is consult
+ * `FORGE_WRITABLE_SITE_IDS`. Both tools `#13` adds are exactly that shape.
+ *
+ * So the gate is applied where the tool is registered, off the same machine-readable
+ * `readOnlyHint` this file already treats as the read/write split, and the tool's own
+ * `inputSchema` decides which allowlists it must satisfy — see `writeScopeRefusal`.
+ * A write tool cannot opt out of it, and cannot be added without it, because it never
+ * had a say in either. `src/index.ts` registers from `tools`, so this is the only
+ * form of these handlers that is reachable.
+ *
+ * A read tool is returned untouched — not gated with a check that always passes, so
+ * nothing about the read surface depends on this function being right.
+ */
+function withWriteScope(definition: ToolDefinition): ToolDefinition {
+  if (definition.annotations.readOnlyHint === true) return definition;
+
+  const { inputSchema, handler } = definition;
+  return {
+    ...definition,
+    handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+      const refused = writeScopeRefusal(inputSchema, args);
+      if (refused) return refused;
+      return handler(args, ctx);
+    },
+  };
+}
+
+export const tools: ToolDefinition[] = registered.map(withWriteScope);

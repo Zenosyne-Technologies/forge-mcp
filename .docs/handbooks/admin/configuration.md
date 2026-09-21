@@ -32,7 +32,12 @@ updated: 2026-09-22
 | `FORGE_WRITABLE_SERVER_IDS` | no | Comma-separated Forge server ids a write may address. Unset means "any" |
 | `FORGE_WRITABLE_SITE_IDS` | no | Comma-separated Forge site ids a site-scoped write may address. Unset means "any" |
 
-All five are read the same way: the value is trimmed, and a value that is empty or only whitespace is treated as **not set at all** rather than as a value. `FORGE_WRITES_ENABLED=""` is an operator who set nothing.
+Every value is trimmed, so a stray newline out of a shell profile is not part of it.
+
+The three write variables then split on one point, and the split is deliberate:
+
+- **`FORGE_WRITES_ENABLED` is a switch.** Blank counts as not set — `FORGE_WRITES_ENABLED=""` is an operator who set nothing, and both readings of a blank switch are *off*, so nothing is lost by treating them alike. This is the same rule `FORGE_ORG` documents.
+- **The two allowlists are read by presence.** Setting one — to anything, including blank — means you meant to narrow, and what you named is what is permitted. `FORGE_WRITABLE_SERVER_IDS="   "` therefore permits **nothing**, exactly as `FORGE_WRITABLE_SERVER_IDS=","` does. To lift a narrowing, **remove the variable**; do not blank it.
 
 Changing any of them takes effect when the server is restarted. Nothing in a conversation, a tool argument, a Forge response or a deployment script can change them while it runs.
 
@@ -64,9 +69,9 @@ FORGE_WRITABLE_SERVER_IDS=1001,1002
 FORGE_WRITABLE_SITE_IDS=5001
 ```
 
-- **Unset means unrestricted.** A list you do not set does not narrow anything.
-- **Set means only these.** Ids are separated by commas, each one is trimmed (`1001, 1002` is fine), and each is matched **exactly as a string**: `007` does not match `7`, because Forge issued one of those and not the other.
-- **A list that is set and names nothing — `,` or `" , "` — permits nothing.** You set the variable, so you meant to narrow; a narrowing that silently became "no limit" is the mistake this exists to prevent. Unset the variable rather than blanking it.
+- **Absent means unrestricted.** A list that is not in the environment at all does not narrow anything.
+- **Present means only these.** Ids are separated by commas, each one is trimmed (`1001, 1002` is fine), and each is matched **exactly as a string**: `007` does not match `7`, because Forge issued one of those and not the other.
+- **A list that is present and names nothing permits nothing** — `,`, `" , "`, and a blank `"   "` alike. You set the variable, so you meant to narrow; a narrowing that silently became "no limit" is the mistake this exists to prevent, and blanking a list is one keystroke away from emptying it. **Remove the variable to lift a narrowing.** This is the one place these variables do *not* follow the `FORGE_ORG` blank-is-unset rule, and the paragraph above says why.
 - **Both lists are checked, not whichever is set.** `deploy_site` and `reset_deployment_state` address one site on one server, so they must satisfy `FORGE_WRITABLE_SITE_IDS` **and** `FORGE_WRITABLE_SERVER_IDS`. Listing a site does not exempt its server.
 - **`reboot_server` is not narrowed by the site list.** A reboot takes down every site on the box and names none of them, so only `FORGE_WRITABLE_SERVER_IDS` constrains it. To keep an agent away from a server entirely, name servers.
 

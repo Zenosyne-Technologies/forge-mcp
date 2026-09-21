@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 
 import { ForgeClient } from "../src/client.js";
 import { OrganizationResolver } from "../src/org.js";
@@ -16,6 +17,7 @@ import {
   WRITE_OUT_OF_SCOPE_LABEL,
   WRITE_SCOPE_OPERATOR_ACTION,
   emittedForm,
+  writeScopeRefusal,
   type AcceptedWriteResult,
   type RefusedWriteResult,
 } from "../src/tools/common.js";
@@ -230,25 +232,80 @@ describe("writes are off until an operator says otherwise", () => {
     },
   );
 
-  it("refuses every tool in the registry that is not read-only", async () => {
-    // The complement of the read surface, driven by the registry rather than by the
-    // table above: a fourth write tool added without the gate fails HERE, which is
-    // the check that a per-handler call site cannot make for itself.
+  it("holds every scope rule for every tool in the registry that is not read-only", async () => {
+    /*
+     * The complement of the read surface, driven by the registry rather than by the
+     * table above — and asserting the PROPERTY, not merely that a write tool refuses
+     * while writes are off.
+     *
+     * Refusing when writes are off is the easy half: a tool can satisfy it and still
+     * ignore `FORGE_WRITABLE_SITE_IDS` completely. That is not hypothetical — it is
+     * the exact shape of the two tools #13 adds, and the tests that would have gone
+     * red for it were registration inventories, which the author of such a tool
+     * updates on the way past. So each environment below is checked for each tool:
+     * off, enabled-but-out-of-server-scope, and — for any tool whose own schema
+     * declares a site — enabled-but-out-of-site-scope. The schema is the
+     * discriminator, so no per-tool bookkeeping can drift.
+     */
     const mutating = tools.filter(
       (candidate) => candidate.annotations.readOnlyHint !== true,
     );
     expect(mutating.length).toBeGreaterThan(0);
 
     for (const definition of mutating) {
-      const forge = fakeFetch({ body: {} });
-      const result = await definition.handler(
-        { server_id: SERVER, site_id: SITE },
-        contextFor(forge),
-      );
+      const environments: Array<[string, () => void]> = [
+        ["writes off", (): void => {}],
+        [
+          "outside the server allowlist",
+          (): void => {
+            enableWrites();
+            process.env[WRITABLE_SERVERS_VAR] = "9999";
+          },
+        ],
+      ];
 
-      expectRefusal(result);
-      expect(forge.calls).toEqual([]);
+      if ("site_id" in definition.inputSchema) {
+        environments.push([
+          "outside the site allowlist",
+          (): void => {
+            enableWrites();
+            process.env[WRITABLE_SITES_VAR] = "9999";
+          },
+        ]);
+      }
+
+      for (const [, configure] of environments) {
+        for (const variable of SCOPE_VARS) delete process.env[variable];
+        configure();
+
+        const forge = fakeFetch({ body: {} });
+        const result = await definition.handler(
+          { server_id: SERVER, site_id: SITE },
+          contextFor(forge),
+        );
+
+        expectRefusal(result);
+        expect(forge.calls).toEqual([]);
+      }
     }
+  });
+
+  it("gates a site-scoped tool on the site list even if its handler never asks", () => {
+    // The unit-level statement of the same property, and the one that fails for the
+    // bypass the registry test now backstops: what a tool DECLARES decides which
+    // allowlists it must satisfy, so a handler cannot narrow its own gate by
+    // offering fewer ids than it takes.
+    enableWrites();
+    process.env[WRITABLE_SITES_VAR] = "9999";
+
+    const siteScoped = { server_id: z.string(), site_id: z.string() };
+    const serverScoped = { server_id: z.string() };
+    const args = { server_id: SERVER, site_id: SITE };
+
+    expect(writeScopeRefusal(siteScoped, args)).toBeDefined();
+    // And the contrast that keeps it honest: a tool that declares no site is not
+    // gated on sites, which is what makes reboot_server work under a site list.
+    expect(writeScopeRefusal(serverScoped, args)).toBeUndefined();
   });
 
   it.each(WRITES)(
@@ -365,33 +422,59 @@ describe("the allowlists narrow what an enabled write may address", () => {
     ).toEqual(expectedCall(WRITES[2] as WriteCase));
   });
 
-  it.each(["", "   ", "\t"])(
-    "treats %j as an unset list rather than as an empty one",
+  it.each([",", " , ", ",,", "", "   ", "\t", " ,\n"])(
+    "permits nothing when the list is set to %j and names no usable id",
     async (value) => {
-      // The FORGE_ORG convention: a blank value is an operator who set nothing, so
-      // it must not read as "narrow to nothing" and strand a configured install.
-      process.env[WRITABLE_SERVERS_VAR] = value;
-      const forge = fakeFetch({ body: {} });
-
-      expect(
-        await attemptWrite(forge, () =>
-          run("reboot_server", { server_id: SERVER }, forge),
-        ),
-      ).toEqual(expectedCall(WRITES[2] as WriteCase));
-    },
-  );
-
-  it.each([",", " , ", ",,"])(
-    "permits nothing when %j names no usable id",
-    async (value) => {
-      // Set, and naming nothing: the operator meant to narrow, so the only safe
-      // reading is that nothing is permitted. A narrowing that silently became "no
-      // limit" is the configuration mistake this gate exists to make impossible.
+      // The list is read by PRESENCE, not by content. `","` and `"   "` are two
+      // forms of one operator typo, a keystroke apart; under the empty-is-unset rule
+      // the first permitted nothing and the second permitted EVERY server the token
+      // can see, silently. Both now mean what the operator's setting the variable
+      // said they meant: narrow — and what was named is nothing.
       process.env[WRITABLE_SERVERS_VAR] = value;
 
       await expectRefusedAndSilent("reboot_server", { server_id: SERVER });
     },
   );
+
+  it.each([",", "   "])(
+    "gives %j the same answer on the site list as on the server list",
+    async (value) => {
+      // One rule for both lists: the fix is not a special case for one of them.
+      process.env[WRITABLE_SITES_VAR] = value;
+
+      await expectRefusedAndSilent("deploy_site", {
+        server_id: SERVER,
+        site_id: SITE,
+      });
+    },
+  );
+
+  it("narrows nothing when the list is absent from the environment", async () => {
+    // The other half of presence-reading, and the reason it has to be tested next
+    // to the blank case: "absent" must still mean unrestricted, or an operator who
+    // enabled writes and stopped there could write nothing at all.
+    expect(WRITABLE_SERVERS_VAR in process.env).toBe(false);
+    const forge = fakeFetch({ body: {} });
+
+    expect(
+      await attemptWrite(forge, () =>
+        run("reboot_server", { server_id: SERVER }, forge),
+      ),
+    ).toEqual(expectedCall(WRITES[2] as WriteCase));
+  });
+
+  it("reads a blank switch and a blank list differently, on purpose", async () => {
+    // FORGE_WRITES_ENABLED keeps the FORGE_ORG convention — blank is unset, and both
+    // readings of a blank master switch are OFF, so nothing is lost. An allowlist has
+    // no such luck: blank-as-unset is the permissive answer. The asymmetry is the
+    // fix, not an inconsistency; this test is here so that removing it goes red.
+    process.env[WRITES_ENABLED_VAR] = "   ";
+    await expectRefusedAndSilent("reboot_server", { server_id: SERVER });
+
+    enableWrites();
+    process.env[WRITABLE_SERVERS_VAR] = "   ";
+    await expectRefusedAndSilent("reboot_server", { server_id: SERVER });
+  });
 
   it("matches an id exactly, never numerically", async () => {
     // Forge issued one of these and not the other. Equating them would widen a list
@@ -616,6 +699,77 @@ describe("the refusal reads as a settled configuration, not a failure", () => {
     expect(emitted).not.toContain("accepted");
     expect(emitted).not.toContain(ACCEPTED_NOT_DONE_LABEL);
     expect(emitted).not.toContain("confirm_with");
+  });
+});
+
+describe("the gate reads the environment, not the prototype chain", () => {
+  /**
+   * Sets an inherited property and guarantees it is gone again.
+   *
+   * `process.env[name]` is an ordinary property lookup, so with the real variable
+   * unset it walks the chain to `Object.prototype` and answers whatever was put
+   * there. The restore is in a `finally` and is not optional: a leaked
+   * `Object.prototype` key outlives the test, is visible to every later test in the
+   * run, and would turn one red test into an unreadable cascade.
+   */
+  async function withPollutedPrototype(
+    name: string,
+    value: string,
+    body: () => Promise<void>,
+  ): Promise<void> {
+    Object.defineProperty(Object.prototype, name, {
+      value,
+      configurable: true,
+      writable: true,
+      // Non-enumerable, so nothing that iterates an object elsewhere in this run
+      // picks it up while it is in place.
+      enumerable: false,
+    });
+    try {
+      // The premise, asserted rather than assumed: a plain read really does see it,
+      // which is what makes the refusal below evidence of anything.
+      expect(process.env[name]).toBe(value);
+      expect(Object.hasOwn(process.env, name)).toBe(false);
+      await body();
+    } finally {
+      delete (Object.prototype as Record<string, unknown>)[name];
+      expect(process.env[name]).toBeUndefined();
+    }
+  }
+
+  it("is not enabled by FORGE_WRITES_ENABLED on Object.prototype", async () => {
+    // Latent rather than reachable — there is no pollution sink in this process, the
+    // only JSON.parse is on an upstream response body, and nothing merges or spreads
+    // parsed input. It is closed anyway, because what it flips is OFF to ON, and OFF
+    // is the shipped default.
+    await withPollutedPrototype(WRITES_ENABLED_VAR, WRITES_ENABLED_VALUE, () =>
+      expectRefusedAndSilent("reboot_server", { server_id: SERVER }),
+    );
+  });
+
+  it.each(WRITES)(
+    "$name is not enabled by a polluted prototype either",
+    async (write) => {
+      await withPollutedPrototype(WRITES_ENABLED_VAR, WRITES_ENABLED_VALUE, () =>
+        expectRefusedAndSilent(write.name, write.args),
+      );
+    },
+  );
+
+  it("still honours the real variable when the prototype disagrees", async () => {
+    // The other direction: the own property is what is read, so an operator who
+    // enabled writes is not overruled by an inherited value either.
+    enableWrites();
+
+    await withPollutedPrototype(WRITABLE_SERVERS_VAR, "9999", async () => {
+      const forge = fakeFetch({ body: {} });
+
+      expect(
+        await attemptWrite(forge, () =>
+          run("reboot_server", { server_id: SERVER }, forge),
+        ),
+      ).toEqual(expectedCall(WRITES[2] as WriteCase));
+    });
   });
 });
 

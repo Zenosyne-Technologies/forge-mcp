@@ -16,7 +16,6 @@ import {
   whole,
   withDataNotice,
   withPageQuery,
-  writeScopeRefusal,
 } from "./common.js";
 
 /**
@@ -281,13 +280,10 @@ export const rebootServerTool: ToolDefinition = {
     idempotentHint: false,
   },
   handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
-    // First statement, ahead of everything: the operator's scope is settled before
-    // an identifier is validated, before the organization is resolved — which may
-    // itself issue GET /orgs — and therefore before anything can reach the wire.
-    // A reboot addresses no site, so no site id is offered to the gate.
-    const refused = writeScopeRefusal({ server_id: args["server_id"] });
-    if (refused) return refused;
-
+    // The operator's write scope is NOT checked here. It is applied by the registry
+    // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
+    // later one — can be written without it. Nothing below runs unless the write is
+    // in scope.
     const serverId = requirePathSegment(args["server_id"], "server_id");
     const org = await ctx.org.slug();
 

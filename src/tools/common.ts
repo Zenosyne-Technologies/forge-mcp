@@ -1,4 +1,4 @@
-import { z } from "zod";
+import { z, type ZodRawShape } from "zod";
 
 import { ForgeError } from "../errors.js";
 import {
@@ -803,43 +803,70 @@ export interface RefusedWriteResult {
   operator_action: string;
 }
 
-/** The identifiers a write addresses, exactly as the model sent them. */
-export interface WriteTarget {
-  /** Every write in this server is server-scoped; this is always present. */
-  server_id: unknown;
-  /** Present, even as `undefined`, only on a write that addresses one site. */
-  site_id?: unknown;
+/**
+ * The raw value of one variable, and only when the process environment itself
+ * carries it.
+ *
+ * `process.env[name]` is an ordinary property lookup, so it walks a prototype chain
+ * that ends at `Object.prototype`: with the real variable unset,
+ * `Object.prototype.FORGE_WRITES_ENABLED = "1"` makes the plain read answer `"1"`
+ * and this gate allow. Nothing in this process pollutes a prototype today — the only
+ * `JSON.parse` is on an upstream response body, and nothing merges or spreads parsed
+ * input into an object — so this is latent rather than reachable. It is closed
+ * anyway, because what it flips is OFF to ON, and OFF is the shipped default: the
+ * cost is one call and the failure it prevents is the whole control.
+ *
+ * `Object.hasOwn` is the presence test every reader below is built on, which is why
+ * it lives here rather than in one of them.
+ */
+function environmentValue(name: string): string | undefined {
+  return Object.hasOwn(process.env, name) ? process.env[name] : undefined;
 }
 
 /**
- * Reads one variable under the convention `FORGE_ORG` already documents.
+ * Reads a SWITCH under the convention `FORGE_ORG` already documents.
  *
  * Trimmed, because a stray newline out of a shell profile is not part of a value;
  * empty or whitespace-only is treated as UNSET rather than as a value, because
- * `FORGE_WRITES_ENABLED=""` is an operator who set nothing. One convention in this
- * codebase, not two.
+ * `FORGE_WRITES_ENABLED=""` is an operator who set nothing.
+ *
+ * That convention is right HERE and wrong for an allowlist — see `allowlist` — and
+ * the difference is deliberate rather than an inconsistency waiting to be tidied
+ * away. For a switch, "set to nothing" and "not set" have the same safe reading: OFF.
+ * There is no third thing a blank master switch could mean, so collapsing the two
+ * costs nothing.
  */
 function configuredValue(name: string): string | undefined {
-  const trimmed = process.env[name]?.trim();
+  const trimmed = environmentValue(name)?.trim();
   return trimmed ? trimmed : undefined;
 }
 
 /**
  * Parses one allowlist, or reports that the operator set none.
  *
- * `undefined` means UNSET — the list does not narrow anything, which is what an
- * operator who enabled writes and stopped there asked for. A SET list narrows to
- * exactly the ids it names, matched as whole strings after trimming: `007` is not
- * `7`, because Forge issued one of them and not the other, and a comparison that
- * quietly equated them would widen a list its author wrote to be narrow.
+ * Read by PRESENCE, not by content — deliberately NOT through `configuredValue`, and
+ * this is the one place in this codebase where the two differ. If you are here to
+ * make them consistent, read this paragraph first.
  *
- * A list that is set and names nothing usable — `","`, `" , "` — parses to an EMPTY
- * set, which permits nothing. That is the only safe reading: the operator set the
- * variable, so they meant to narrow, and a narrowing that silently became "no limit"
- * is precisely the configuration mistake this gate exists to make impossible.
+ * On a switch, blank and absent mean the same safe thing. On an allowlist they mean
+ * opposite things, and the empty-is-unset rule resolves the dangerous one silently:
+ * `FORGE_WRITABLE_SERVER_IDS=","` names nothing and permits nothing, while
+ * `FORGE_WRITABLE_SERVER_IDS="   "` — the same operator typo one keystroke away —
+ * would trim to empty, read as UNSET, and permit EVERY server the token can see.
+ * Two adjacent forms of one mistake with opposite outcomes, the dangerous one giving
+ * no sign. So presence is the signal: the operator set the variable, therefore they
+ * meant to narrow, and what they named is what is permitted — even when that is
+ * nothing. An operator who wants no limit unsets the variable rather than blanking
+ * it, which is the one action that cannot be a typo for the other.
+ *
+ * `undefined` therefore means the variable is ABSENT, and only then does the list
+ * narrow nothing. A present list narrows to exactly the ids it names, matched as
+ * whole strings after trimming: `007` is not `7`, because Forge issued one of them
+ * and not the other, and a comparison that quietly equated them would widen a list
+ * its author wrote to be narrow.
  */
 function allowlist(name: string): Set<string> | undefined {
-  const raw = configuredValue(name);
+  const raw = environmentValue(name);
   if (raw === undefined) return undefined;
   return new Set(
     raw
@@ -861,11 +888,22 @@ function withinAllowlist(name: string, raw: unknown): boolean {
 /**
  * Decides whether this server may perform this write, before a request exists.
  *
- * Called as the FIRST statement of every write tool's handler — ahead of
+ * Applied by the registry in `src/tools/index.ts` to every tool that is not
+ * `readOnlyHint: true`, ahead of that tool's handler — so ahead of
  * `requirePathSegment`, ahead of `ctx.org.slug()` (which may itself issue
  * `GET /orgs`), and therefore ahead of anything that could reach the wire. A refusal
  * leaves the client untouched: not a request that would have 403'd, not an
  * organization lookup, nothing.
+ *
+ * WHICH LISTS APPLY IS DECIDED BY THE TOOL, NOT BY THE CALL. `inputSchema` is the
+ * tool's own published contract — a tool that addresses a site declares a `site_id`
+ * argument, and `tools/list` shows it — so a site-scoped write cannot be checked
+ * against the server list alone. Two readier-looking discriminators are both wrong:
+ * a per-handler call passing the ids can simply omit one (the tool is then gated and
+ * still bypasses `FORGE_WRITABLE_SITE_IDS`), and reading `"site_id" in args` moves
+ * the decision to the CALLER, so a `deploy_site` invoked without a `site_id` key
+ * would skip the site list entirely — turning a developer's omission into a caller's
+ * omission rather than closing it. The schema is the one source that is neither.
  *
  * It returns a RESULT rather than throwing, which is deliberate. A refusal is not a
  * failure — the server did exactly what it is configured to do — and rendering it
@@ -880,21 +918,26 @@ function withinAllowlist(name: string, raw: unknown): boolean {
  * `acceptedForProcessing` instead: a fixed-string result whose first key is the
  * notice, carrying no identifier and no upstream byte.
  *
- * @param target the identifiers the write addresses, as the model sent them
- * @returns the refusal to return from the handler, or `undefined` when the write is
- *   in scope and the handler should proceed
+ * @param inputSchema the tool's own declared arguments, which decide what it
+ *   addresses and therefore which allowlists it must satisfy
+ * @param args the arguments as the model sent them, read only for the ids
+ * @returns the refusal to return in place of the tool's result, or `undefined` when
+ *   the write is in scope and the handler should run
  */
 export function writeScopeRefusal(
-  target: WriteTarget,
+  inputSchema: ZodRawShape,
+  args: Record<string, unknown>,
 ): RefusedWriteResult | undefined {
   const enabled = configuredValue(WRITES_ENABLED_VAR) === WRITES_ENABLED_VALUE;
-  const serverInScope = withinAllowlist(WRITABLE_SERVERS_VAR, target.server_id);
-  // The site list is consulted only by a write that addresses a site. A reboot takes
+  const serverInScope = withinAllowlist(WRITABLE_SERVERS_VAR, args["server_id"]);
+  // The site list is consulted only by a tool that DECLARES a site. A reboot takes
   // down every site on the box and names none of them, so narrowing SITES must not
   // read as narrowing that — an operator who wants reboots narrowed names servers.
+  // A tool that declares one and is called without it fails closed here, because an
+  // absent id is on no list.
   const siteInScope =
-    !("site_id" in target) ||
-    withinAllowlist(WRITABLE_SITES_VAR, target.site_id);
+    !("site_id" in inputSchema) ||
+    withinAllowlist(WRITABLE_SITES_VAR, args["site_id"]);
 
   // Both lists, not whichever one was reached first: a site-scoped write satisfies
   // the site list AND the server list, because the site sits on the server and a

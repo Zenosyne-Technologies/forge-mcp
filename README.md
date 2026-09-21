@@ -33,7 +33,10 @@ If your token sees exactly one organization, it is resolved automatically on the
 and `FORGE_ORG` is unnecessary. With more than one and no `FORGE_ORG` set, the server fails with an
 error naming the slugs available to you.
 
-Every value is trimmed, and one that is empty or only whitespace counts as **not set**.
+Every value is trimmed. A blank `FORGE_WRITES_ENABLED` counts as not set, as `FORGE_ORG` does — a
+blank switch is off either way. The two allowlists are read by **presence** instead: setting one to
+anything, blank included, means you meant to narrow, so `FORGE_WRITABLE_SERVER_IDS="   "` permits
+nothing rather than everything. Remove the variable to lift a narrowing.
 
 Your token is read from the environment and is never written to logs, error messages or tool
 output.
@@ -54,9 +57,10 @@ That trade is deliberate, and you meet its cost on day one: the first `deploy_si
 will not deploy. It was chosen anyway, because the alternative is an install that can reboot
 production out of the box, and the default is what most installs keep.
 
-An allowlist you do not set narrows nothing; one you do set permits only the ids it names, matched
-exactly (`007` is not `7`). A site-scoped write must satisfy **both** lists. A list that is set and
-names nothing permits nothing.
+An allowlist that is absent narrows nothing; one that is present permits only the ids it names,
+matched exactly (`007` is not `7`). A site-scoped write must satisfy **both** lists — which of them
+apply is decided by the tool's own declared arguments, not by what a caller passes. A list that is
+present and names nothing — `,` or `"   "` — permits nothing.
 
 Until then — and for any id outside the allowlists — a write tool returns the same refusal: a
 result, not an error, saying that this server is configured not to perform the write, that nothing
