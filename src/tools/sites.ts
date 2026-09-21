@@ -27,6 +27,7 @@ import {
   url,
   withDataNotice,
   withPageQuery,
+  writeScopeRefusal,
 } from "./common.js";
 
 /**
@@ -458,6 +459,17 @@ export const deploySiteTool: ToolDefinition = {
     idempotentHint: false,
   },
   handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+    // First statement, ahead of everything: the operator's scope is settled before
+    // an identifier is validated, before the organization is resolved — which may
+    // itself issue GET /orgs — and therefore before anything can reach the wire.
+    // A deployment addresses one site on one server, so both ids are offered and
+    // both allowlists, where set, must admit them.
+    const refused = writeScopeRefusal({
+      server_id: args["server_id"],
+      site_id: args["site_id"],
+    });
+    if (refused) return refused;
+
     // Both segments are settled before anything is sent, exactly as on the read
     // path — and it matters more here, because the request they build is a write.
     const serverId = requirePathSegment(args["server_id"], "server_id");
@@ -504,6 +516,13 @@ export const resetDeploymentStateTool: ToolDefinition = {
     idempotentHint: false,
   },
   handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+    // Same gate, same position, same two allowlists: a reset is site-scoped too.
+    const refused = writeScopeRefusal({
+      server_id: args["server_id"],
+      site_id: args["site_id"],
+    });
+    if (refused) return refused;
+
     const serverId = requirePathSegment(args["server_id"], "server_id");
     const siteId = requirePathSegment(args["site_id"], "site_id");
     const org = await ctx.org.slug();

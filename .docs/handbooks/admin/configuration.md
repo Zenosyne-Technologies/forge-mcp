@@ -2,14 +2,15 @@
 doc: Configuring forge-mcp
 type: handbook
 status: active
-summary: The environment variables forge-mcp reads, what happens with one Forge organization versus several, what to do about each organization-resolution error message, and how to gate its tools in an MCP client using their annotations.
-keywords: [configuration, forge-org, forge-api-key, environment, organization, troubleshooting, annotations, readOnlyHint, destructiveHint, idempotentHint, gating]
+summary: The environment variables forge-mcp reads, why writes are off until an operator opts in and exactly what that first refusal looks like, how FORGE_WRITES_ENABLED and the two id allowlists are parsed, what happens with one Forge organization versus several, what to do about each organization-resolution error message, and how to gate its tools in an MCP client using their annotations.
+keywords: [configuration, forge-org, forge-api-key, forge-writes-enabled, forge-writable-server-ids, forge-writable-site-ids, write scope, allowlist, default off, first run, environment, organization, troubleshooting, annotations, readOnlyHint, destructiveHint, idempotentHint, gating]
 level: project
 audience: admin
 module: configuration
 sources:
   - src/org.ts
   - src/client.ts
+  - src/tools/common.ts
   - src/tools/index.ts
 related:
   - "[[organization-resolution]]"
@@ -23,7 +24,73 @@ updated: 2026-09-22
 
 ## Environment variables
 
-`FORGE_API_KEY` is required. `FORGE_ORG` is optional and only matters if your token can see more than one Forge organization.
+| Variable | Required | What it does |
+|---|---|---|
+| `FORGE_API_KEY` | yes | Your Forge API token |
+| `FORGE_ORG` | only with more than one organization | The organization slug to act on |
+| `FORGE_WRITES_ENABLED` | to perform any write at all | `1` enables the write tools. Anything else, including unset, disables them |
+| `FORGE_WRITABLE_SERVER_IDS` | no | Comma-separated Forge server ids a write may address. Unset means "any" |
+| `FORGE_WRITABLE_SITE_IDS` | no | Comma-separated Forge site ids a site-scoped write may address. Unset means "any" |
+
+All five are read the same way: the value is trimmed, and a value that is empty or only whitespace is treated as **not set at all** rather than as a value. `FORGE_WRITES_ENABLED=""` is an operator who set nothing.
+
+Changing any of them takes effect when the server is restarted. Nothing in a conversation, a tool argument, a Forge response or a deployment script can change them while it runs.
+
+## Writes are off until you turn them on
+
+**A fresh install of forge-mcp will not deploy, reboot or reset anything.** The three write tools are registered and visible, and every one of them refuses until you set `FORGE_WRITES_ENABLED=1`.
+
+That is a deliberate trade, and it has a cost you will meet on day one: the first `deploy_site` an agent tries will not deploy. It was chosen anyway, because the alternative is an install that can reboot production out of the box, and the default is what most installs keep. These tools address infrastructure **by numeric id**, and nothing distinguishes a staging server from a production one except the number — so until you say which numbers, the answer is none of them.
+
+It also matters *what* an agent is reading when it decides to call a write tool. A deployment listing carries commit messages, git authors and branch names, and those are written by anyone who can push a branch to the deployed repository — not only by you. Text like that can argue with a model. It cannot argue with this: the check is a comparison against this server's own environment, made before a request exists, and no wording in any tool result can move it.
+
+### Turning writes on
+
+```bash
+FORGE_WRITES_ENABLED=1
+```
+
+**Exactly `1`, and nothing else.** Not `true`, not `yes`, not `on`, not `enabled`, in any capitalisation — all of those leave writes **off**, as does `0`, an empty value, or a typo. The rule is one character on purpose: a word has near-misses that look right, and `1` does not. If you guess wrong the tools keep refusing, and the refusal spells out the value that works.
+
+Surrounding whitespace is trimmed, so `FORGE_WRITES_ENABLED=" 1 "` enables writes.
+
+### Narrowing which ids may be written to
+
+Enabling writes permits a write to **any** server or site the token can see. The two allowlists narrow that:
+
+```bash
+FORGE_WRITES_ENABLED=1
+FORGE_WRITABLE_SERVER_IDS=1001,1002
+FORGE_WRITABLE_SITE_IDS=5001
+```
+
+- **Unset means unrestricted.** A list you do not set does not narrow anything.
+- **Set means only these.** Ids are separated by commas, each one is trimmed (`1001, 1002` is fine), and each is matched **exactly as a string**: `007` does not match `7`, because Forge issued one of those and not the other.
+- **A list that is set and names nothing — `,` or `" , "` — permits nothing.** You set the variable, so you meant to narrow; a narrowing that silently became "no limit" is the mistake this exists to prevent. Unset the variable rather than blanking it.
+- **Both lists are checked, not whichever is set.** `deploy_site` and `reset_deployment_state` address one site on one server, so they must satisfy `FORGE_WRITABLE_SITE_IDS` **and** `FORGE_WRITABLE_SERVER_IDS`. Listing a site does not exempt its server.
+- **`reboot_server` is not narrowed by the site list.** A reboot takes down every site on the box and names none of them, so only `FORGE_WRITABLE_SERVER_IDS` constrains it. To keep an agent away from a server entirely, name servers.
+
+Ids come from `list_servers` and `list_sites` — the same values the tools take as arguments.
+
+### What you see when writes are not permitted
+
+The tool returns a result rather than an error, because nothing failed: the server did what it is configured to do. It looks like this, identically, for every write tool and every id:
+
+```json
+{
+  "refusal_notice": "This forge-mcp server is configured not to perform this write, so nothing was sent to Forge and nothing changed. Writes are off unless an operator sets FORGE_WRITES_ENABLED=1, …",
+  "outcome": "refused_by_configuration",
+  "operator_action": "To allow writes, set FORGE_WRITES_ENABLED=1 in this server's environment and restart it. …"
+}
+```
+
+Three things about it are worth knowing before you meet it:
+
+- **Nothing was sent to Forge.** Not the write, and not the organization lookup either. The refusal happens before a request exists, so there is nothing in your Forge audit trail and nothing that got half-way.
+- **It is the same refusal every time.** Writes-off, a server outside the list and a site outside the list produce byte-identical text, and it never repeats the id you passed. It cannot tell you whether the id exists or whether your token can see it, because it never asked — which is exactly the point: an agent cannot use a refusal to map your infrastructure.
+- **It is not a retryable failure and not a bug.** The wording says so at length, on purpose: it is read by a model that would otherwise try again, wait, or look for another tool that might work.
+
+If you did not intend writes to be off, the fix is the variable and a restart. If you did, this is the system working.
 
 ## What happens on the first tool call
 

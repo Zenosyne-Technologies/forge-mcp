@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { ForgeClient } from "../src/client.js";
 import {
@@ -50,6 +50,48 @@ import {
 const TOKEN = "test-token";
 const ORG = "zenosyne-ltd";
 const API = "https://forge.laravel.com/api";
+
+/**
+ * This file asserts what the three write tools DO, so it runs them with the
+ * operator's write scope opened — every assertion below is about the ENABLED path.
+ *
+ * `writeScopeRefusal` (#42) gates all three on `FORGE_WRITES_ENABLED`, unset meaning
+ * disabled, so without this the tools here would refuse before constructing a request
+ * and this suite would be asserting the gate rather than the tools. Nothing is
+ * weakened by it: these tests assert exactly what they asserted before the gate
+ * existed, which is what makes them the proof that the gate changed nothing on the
+ * enabled path. The gate's own behaviour — default off, the allowlists, what a
+ * refusal sends (nothing) — is `write-scope.test.ts`.
+ *
+ * The two allowlists are cleared rather than assumed absent: a contributor whose
+ * shell exports one would otherwise see this file fail for a reason that has nothing
+ * to do with the tools it tests. The environment is restored after every test, so no
+ * ordering between files or tests can leak an opt-in.
+ */
+const WRITE_SCOPE_VARS = [
+  "FORGE_WRITES_ENABLED",
+  "FORGE_WRITABLE_SERVER_IDS",
+  "FORGE_WRITABLE_SITE_IDS",
+] as const;
+
+let savedScope: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  savedScope = Object.fromEntries(
+    WRITE_SCOPE_VARS.map((name) => [name, process.env[name]]),
+  );
+  process.env["FORGE_WRITES_ENABLED"] = "1";
+  delete process.env["FORGE_WRITABLE_SERVER_IDS"];
+  delete process.env["FORGE_WRITABLE_SITE_IDS"];
+});
+
+afterEach(() => {
+  for (const name of WRITE_SCOPE_VARS) {
+    const value = savedScope[name];
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+});
 
 function contextFor(forge: FakeFetch): ToolContext {
   const client = new ForgeClient({ token: TOKEN, fetchImpl: forge.fetchImpl });

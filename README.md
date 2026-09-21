@@ -25,13 +25,50 @@ implementation written against the current API rather than a port of an older on
 |---|---|---|
 | `FORGE_API_KEY` | yes | A Forge API token from [your API settings](https://forge.laravel.com/profile/api) |
 | `FORGE_ORG` | only if you belong to more than one organization | Organization slug, e.g. `acme-ltd` |
+| `FORGE_WRITES_ENABLED` | to use any write tool | `1` enables them. Anything else, including unset, leaves them off |
+| `FORGE_WRITABLE_SERVER_IDS` | no | Comma-separated server ids a write may address. Unset means any |
+| `FORGE_WRITABLE_SITE_IDS` | no | Comma-separated site ids a site-scoped write may address. Unset means any |
 
 If your token sees exactly one organization, it is resolved automatically on the first tool call
 and `FORGE_ORG` is unnecessary. With more than one and no `FORGE_ORG` set, the server fails with an
 error naming the slugs available to you.
 
+Every value is trimmed, and one that is empty or only whitespace counts as **not set**.
+
 Your token is read from the environment and is never written to logs, error messages or tool
 output.
+
+### Writes are off by default
+
+**A fresh install cannot deploy, reboot or reset anything.** Every write tool is registered and
+visible, and every one of them refuses until an operator sets `FORGE_WRITES_ENABLED=1` and restarts
+the server:
+
+```bash
+FORGE_WRITES_ENABLED=1                 # exactly "1" — not true, yes, on, or a typo
+FORGE_WRITABLE_SERVER_IDS=1001,1002    # optional: only these servers
+FORGE_WRITABLE_SITE_IDS=5001           # optional: only these sites
+```
+
+That trade is deliberate, and you meet its cost on day one: the first `deploy_site` an agent tries
+will not deploy. It was chosen anyway, because the alternative is an install that can reboot
+production out of the box, and the default is what most installs keep.
+
+An allowlist you do not set narrows nothing; one you do set permits only the ids it names, matched
+exactly (`007` is not `7`). A site-scoped write must satisfy **both** lists. A list that is set and
+names nothing permits nothing.
+
+Until then — and for any id outside the allowlists — a write tool returns the same refusal: a
+result, not an error, saying that this server is configured not to perform the write, that nothing
+was sent to Forge, and which variable an operator would set. It is identical for every tool, every
+reason and every id, so it says nothing about whether an id exists or whether your token can see
+it.
+
+This is the one control here that is not advisory. `destructiveHint` is a hint a client may ignore
+and a tool description is text a model can be argued past, but a deployment listing carries commit
+messages, authors and branch names written by anyone who can push to the deployed repository — and
+that text cannot argue with a comparison against this server's own environment, made before a
+request exists. No tool argument reaches it.
 
 ## Tools
 
@@ -60,7 +97,8 @@ Five write tools, which **change production infrastructure**:
 Every tool declares MCP annotations (`readOnlyHint`, `destructiveHint`), so a client can require
 confirmation for the write tools without maintaining its own list. This matters more than it may
 appear: these tools address infrastructure by numeric id, and nothing distinguishes a staging
-server from a production one except the number.
+server from a production one except the number. That is also why the write tools are off until an
+operator names the numbers — see [Writes are off by default](#writes-are-off-by-default).
 
 ### Tools you will not find here
 
