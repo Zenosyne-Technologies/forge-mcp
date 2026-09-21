@@ -1,3 +1,6 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 
@@ -699,6 +702,79 @@ describe("the refusal reads as a settled configuration, not a failure", () => {
     expect(emitted).not.toContain("accepted");
     expect(emitted).not.toContain(ACCEPTED_NOT_DONE_LABEL);
     expect(emitted).not.toContain("confirm_with");
+  });
+});
+
+describe("the ungated form of a write tool is unobtainable", () => {
+  /** The three definitions that mutate production, by the names they are declared under. */
+  const WRITE_DEFINITIONS = [
+    "rebootServerTool",
+    "deploySiteTool",
+    "resetDeploymentStateTool",
+  ] as const;
+
+  /** The one module allowed to name them: the module that gates them. */
+  const GATE_MODULE = "src/tools/index.ts";
+
+  function sourceFiles(root: string): string[] {
+    return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
+      const path = join(root, entry.name);
+      if (entry.isDirectory()) return sourceFiles(path);
+      return entry.name.endsWith(".ts") ? [path] : [];
+    });
+  }
+
+  it.each(WRITE_DEFINITIONS)("%s is not exported", (name) => {
+    // The whole point of the move: the gate is applied where these are registered,
+    // so a definition that could be imported and called directly would be an ungated
+    // production write one `import` away — and sitting exactly where the author of
+    // the next write tool would look for one to copy.
+    const source = readFileSync(GATE_MODULE, "utf8");
+
+    expect(source).toContain(`const ${name}: ToolDefinition = {`);
+    expect(source).not.toContain(`export const ${name}`);
+  });
+
+  it("is named by no module other than the one that gates it", () => {
+    const offenders = [...sourceFiles("src"), ...sourceFiles("test")]
+      .filter((path) => path.replaceAll("\\", "/") !== GATE_MODULE)
+      .filter((path) => {
+        const source = readFileSync(path, "utf8");
+        return WRITE_DEFINITIONS.some((name) => source.includes(name));
+      });
+
+    // This file names them in `WRITE_DEFINITIONS` above, so it excludes itself by
+    // being the thing doing the asserting — anything else is a re-export, a direct
+    // import, or a test reaching around the registry.
+    expect(offenders).toEqual(["test/write-scope.test.ts"]);
+  });
+
+  it("leaves src/index.ts registering from the gated registry and nothing else", () => {
+    // The pairing the whole design rests on: what the server registers is `tools`,
+    // which has been through `withWriteScope`. Change one and this fails.
+    const source = readFileSync("src/index.ts", "utf8");
+
+    expect(source).toContain('from "./tools/index.js"');
+    expect(source).toContain("for (const tool of tools)");
+    expect(source).not.toContain("./tools/servers.js");
+    expect(source).not.toContain("./tools/sites.js");
+  });
+
+  it("gates every write tool the registry hands out", async () => {
+    // The behavioural half, so this describe is not source-text alone: whatever is
+    // in `tools`, it refuses with the environment unset.
+    for (const definition of tools.filter(
+      (candidate) => candidate.annotations.readOnlyHint !== true,
+    )) {
+      const forge = fakeFetch({ body: {} });
+      expectRefusal(
+        await definition.handler(
+          { server_id: SERVER, site_id: SITE },
+          contextFor(forge),
+        ),
+      );
+      expect(forge.calls).toEqual([]);
+    }
   });
 });
 

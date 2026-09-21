@@ -1,20 +1,22 @@
-import type { ZodRawShape } from "zod";
+import { z, type ZodRawShape } from "zod";
 import type { ForgeClient } from "../client.js";
 import type { OrganizationResolver } from "../org.js";
-import { writeScopeRefusal } from "./common.js";
+import {
+  acceptedForProcessing,
+  requirePathSegment,
+  sendWrite,
+  writeScopeRefusal,
+} from "./common.js";
 import {
   getServerStatusTool,
   getServerTool,
   listServersTool,
-  rebootServerTool,
 } from "./servers.js";
 import {
-  deploySiteTool,
   getDeploymentScriptTool,
   getDeploymentsTool,
   getSiteTool,
   listSitesTool,
-  resetDeploymentStateTool,
 } from "./sites.js";
 
 /** Everything a tool handler is given. */
@@ -64,6 +66,199 @@ export interface ToolDefinition<S extends ZodRawShape = ZodRawShape> {
  * resolves either of them, and the reboot sits last because it is the coarsest thing
  * on this list: it takes down every site on the box, not one site's deployment.
  */
+/* ----------------------------------------------------------- the write surface
+ *
+ * The three tools that change production infrastructure are DEFINED HERE, in the
+ * module that gates them, and none of them is exported.
+ *
+ * They lived in `./servers.ts` and `./sites.ts` next to the read tools of the same
+ * resource, which read well and left the ungated form one `import` away — and
+ * exactly where the author of the next write tool would look for one to copy. That
+ * nothing imported them was true and is not the point: the argument for moving the
+ * gate to the registry was that a write tool cannot be ADDED without it, and an
+ * exported `rebootServerTool` whose handler reboots a box with no scope check at all
+ * is that argument's counterexample sitting in the repository. A check you can write
+ * around is a check that will eventually be written around.
+ *
+ * So the ungated form is now unobtainable rather than merely unused: these consts are
+ * module-private, `registered` is module-private, and `tools` — the only thing that
+ * leaves this file, and what `src/index.ts` registers — has been through
+ * `withWriteScope`. Their projections, coercions and read tools stay where they were;
+ * only the definitions that mutate moved.
+ */
+
+/**
+ * The only server action this server will ever send.
+ *
+ * Forge's `ServerAction` enum is `["reboot", "power-cycle"]`, and the difference
+ * between them is a graceful restart and pulling the plug on a live box. One
+ * character of caller influence over this field is the whole distance between them,
+ * so there is no caller influence over it at all: this is a module-level constant, it
+ * is not a parameter, not a default, not a schema field and not an enum a caller
+ * chooses from, and `rebootServerTool`'s input schema has no argument that reaches
+ * it. Exposing `power-cycle` at all is a decision for a separate, reviewable change —
+ * not something an argument can reach today.
+ */
+const REBOOT_ACTION = "reboot";
+
+/** How a caller finds out whether the reboot this tool asked for actually happened. */
+const CONFIRM_REBOOT =
+  "get_server_status for this server_id — it answers once the server is reachable again";
+
+const rebootServerTool: ToolDefinition = {
+  name: "reboot_server",
+  title: "Reboot server",
+  description:
+    "Reboots one Forge server. This CHANGES PRODUCTION INFRASTRUCTURE: every site, worker, queue and database on that box goes down while it restarts. Forge reboots asynchronously, so a successful call means the reboot was ACCEPTED — not that the server rebooted, and not that it is back up. This tool cannot tell you either; read get_server_status for the same server_id to see when it is reachable again. Reboot is the only action it can send.",
+  inputSchema: {
+    server_id: z
+      .string()
+      .describe("Forge server id, exactly as returned by list_servers."),
+  },
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    // Not idempotent, and deliberately not annotated as if it were: calling this
+    // twice reboots the box twice, and the second one lands on a server that was
+    // mid-way through coming back from the first.
+    idempotentHint: false,
+  },
+  handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+    // The operator's write scope is NOT checked here. It is applied by the registry
+    // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
+    // later one — can be written without it. Nothing below runs unless the write is
+    // in scope.
+    const serverId = requirePathSegment(args["server_id"], "server_id");
+    const org = await ctx.org.slug();
+
+    await sendWrite(
+      () =>
+        ctx.client.request<unknown>(
+          "POST",
+          `/orgs/${org}/servers/${serverId}/actions`,
+          // The body is built here, from the constant above and nothing else. No
+          // value from `args` reaches it, so there is no path from a tool argument
+          // to `power-cycle`.
+          { action: REBOOT_ACTION },
+        ),
+      CONFIRM_REBOOT,
+    );
+
+    return acceptedForProcessing({ server_id: serverId }, CONFIRM_REBOOT);
+  },
+};
+
+/**
+ * How a caller finds out what a deployment write actually did.
+ *
+ * `get_deployments` with a page size of one, not the narrower
+ * `GET …/deployments/status`: the listing row is a strict superset of that
+ * endpoint's `{ status, started_at }`, in the same single request, from the same two
+ * identifiers — see `.docs/researches/deployment-state-and-write-semantics.md`. One
+ * constant, used by both deployment writes, because they are answered by the same
+ * read and two copies of that sentence would drift.
+ */
+const CONFIRM_DEPLOYMENT =
+  "get_deployments for this server_id and site_id with page_size 1 — the newest row's status is the answer";
+
+const deploySiteTool: ToolDefinition = {
+  name: "deploy_site",
+  title: "Deploy site",
+  description:
+    "Deploys one Forge site: runs that site's deployment script on the live server. This CHANGES PRODUCTION INFRASTRUCTURE. Forge deploys asynchronously, so a successful call means the deployment was ACCEPTED — not that it ran, not that it finished, and not that it succeeded. This tool cannot tell you which. Call get_deployments for the same server_id and site_id with page_size 1 and read the newest row's status to find out.",
+  inputSchema: {
+    server_id: z
+      .string()
+      .describe("Forge server id, exactly as returned by list_servers."),
+    site_id: z
+      .string()
+      .describe("Forge site id, exactly as returned by list_sites."),
+  },
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    // A second call is a second deployment, not a no-op repeat of the first.
+    idempotentHint: false,
+  },
+  handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+    // The operator's write scope is NOT checked here. It is applied by the registry
+    // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
+    // later one — can be written without it. Nothing below runs unless the write is
+    // in scope.
+    // Both segments are settled before anything is sent, exactly as on the read
+    // path — and it matters more here, because the request they build is a write.
+    const serverId = requirePathSegment(args["server_id"], "server_id");
+    const siteId = requirePathSegment(args["site_id"], "site_id");
+    const org = await ctx.org.slug();
+
+    await sendWrite(
+      () =>
+        // No body. The published operation declares none, and a tool that invented
+        // one — a branch, a commit — would be sending a field Forge does not read
+        // and this project cannot check.
+        ctx.client.request<unknown>(
+          "POST",
+          `/orgs/${org}/servers/${serverId}/sites/${siteId}/deployments`,
+        ),
+      CONFIRM_DEPLOYMENT,
+    );
+
+    return acceptedForProcessing(
+      { server_id: serverId, site_id: siteId },
+      CONFIRM_DEPLOYMENT,
+    );
+  },
+};
+
+const resetDeploymentStateTool: ToolDefinition = {
+  name: "reset_deployment_state",
+  title: "Reset deployment state",
+  description:
+    "Resets one Forge site's deployment state, so a site wedged mid-deploy can deploy again. This CHANGES PRODUCTION INFRASTRUCTURE. Read before you reset: call get_deployments with page_size 1 first, and reset only when the newest row is deploying, pending or queued and its started_at is well past Forge's ten-minute deployment cap. Nothing here can tell you a reset is safe on a site that is not stuck. Forge resets asynchronously: ACCEPTED is not cleared — re-read get_deployments.",
+  inputSchema: {
+    server_id: z
+      .string()
+      .describe("Forge server id, exactly as returned by list_servers."),
+    site_id: z
+      .string()
+      .describe("Forge site id, exactly as returned by list_sites."),
+  },
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    // Resetting twice looks harmless and is not: between the two calls the site may
+    // have started a legitimate deployment, and the second reset lands on that one.
+    idempotentHint: false,
+  },
+  handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+    // The operator's write scope is NOT checked here. It is applied by the registry
+    // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
+    // later one — can be written without it. Nothing below runs unless the write is
+    // in scope.
+    const serverId = requirePathSegment(args["server_id"], "server_id");
+    const siteId = requirePathSegment(args["site_id"], "site_id");
+    const org = await ctx.org.slug();
+
+    await sendWrite(
+      () =>
+        // DELETE, no body, against `…/deployments/status`. The published operation's
+        // `summary` calls this "Update deployment state" and is simply wrong; its
+        // `description` — the contract — reads "Reset the deployment state for the
+        // site." The verb and the description agree, and this is built to them.
+        ctx.client.request<unknown>(
+          "DELETE",
+          `/orgs/${org}/servers/${serverId}/sites/${siteId}/deployments/status`,
+        ),
+      CONFIRM_DEPLOYMENT,
+    );
+
+    return acceptedForProcessing(
+      { server_id: serverId, site_id: siteId },
+      CONFIRM_DEPLOYMENT,
+    );
+  },
+};
+
 const registered: ToolDefinition[] = [
   listServersTool,
   getServerTool,

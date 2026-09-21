@@ -11,7 +11,6 @@ import type { ToolContext, ToolDefinition } from "./index.js";
 import {
   MAX_SCRIPT_CHARS,
   SCRIPT_DATA_LABEL,
-  acceptedForProcessing,
   flag,
   pageShape,
   pagedList,
@@ -21,7 +20,6 @@ import {
   requirePathSegment,
   requireResource,
   scriptText,
-  sendWrite,
   text,
   textList,
   url,
@@ -422,116 +420,5 @@ export const getDeploymentScriptTool: ToolDefinition = {
       deployment_script: view,
       notes,
     });
-  },
-};
-
-/**
- * How a caller finds out what a deployment write actually did.
- *
- * `get_deployments` with a page size of one, not the narrower
- * `GET …/deployments/status`: the listing row is a strict superset of that
- * endpoint's `{ status, started_at }`, in the same single request, from the same two
- * identifiers — see `.docs/researches/deployment-state-and-write-semantics.md`. One
- * constant, used by both deployment writes, because they are answered by the same
- * read and two copies of that sentence would drift.
- */
-const CONFIRM_DEPLOYMENT =
-  "get_deployments for this server_id and site_id with page_size 1 — the newest row's status is the answer";
-
-export const deploySiteTool: ToolDefinition = {
-  name: "deploy_site",
-  title: "Deploy site",
-  description:
-    "Deploys one Forge site: runs that site's deployment script on the live server. This CHANGES PRODUCTION INFRASTRUCTURE. Forge deploys asynchronously, so a successful call means the deployment was ACCEPTED — not that it ran, not that it finished, and not that it succeeded. This tool cannot tell you which. Call get_deployments for the same server_id and site_id with page_size 1 and read the newest row's status to find out.",
-  inputSchema: {
-    server_id: z
-      .string()
-      .describe("Forge server id, exactly as returned by list_servers."),
-    site_id: z
-      .string()
-      .describe("Forge site id, exactly as returned by list_sites."),
-  },
-  annotations: {
-    readOnlyHint: false,
-    destructiveHint: true,
-    // A second call is a second deployment, not a no-op repeat of the first.
-    idempotentHint: false,
-  },
-  handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
-    // The operator's write scope is NOT checked here. It is applied by the registry
-    // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
-    // later one — can be written without it. Nothing below runs unless the write is
-    // in scope.
-    // Both segments are settled before anything is sent, exactly as on the read
-    // path — and it matters more here, because the request they build is a write.
-    const serverId = requirePathSegment(args["server_id"], "server_id");
-    const siteId = requirePathSegment(args["site_id"], "site_id");
-    const org = await ctx.org.slug();
-
-    await sendWrite(
-      () =>
-        // No body. The published operation declares none, and a tool that invented
-        // one — a branch, a commit — would be sending a field Forge does not read
-        // and this project cannot check.
-        ctx.client.request<unknown>(
-          "POST",
-          `/orgs/${org}/servers/${serverId}/sites/${siteId}/deployments`,
-        ),
-      CONFIRM_DEPLOYMENT,
-    );
-
-    return acceptedForProcessing(
-      { server_id: serverId, site_id: siteId },
-      CONFIRM_DEPLOYMENT,
-    );
-  },
-};
-
-export const resetDeploymentStateTool: ToolDefinition = {
-  name: "reset_deployment_state",
-  title: "Reset deployment state",
-  description:
-    "Resets one Forge site's deployment state, so a site wedged mid-deploy can deploy again. This CHANGES PRODUCTION INFRASTRUCTURE. Read before you reset: call get_deployments with page_size 1 first, and reset only when the newest row is deploying, pending or queued and its started_at is well past Forge's ten-minute deployment cap. Nothing here can tell you a reset is safe on a site that is not stuck. Forge resets asynchronously: ACCEPTED is not cleared — re-read get_deployments.",
-  inputSchema: {
-    server_id: z
-      .string()
-      .describe("Forge server id, exactly as returned by list_servers."),
-    site_id: z
-      .string()
-      .describe("Forge site id, exactly as returned by list_sites."),
-  },
-  annotations: {
-    readOnlyHint: false,
-    destructiveHint: true,
-    // Resetting twice looks harmless and is not: between the two calls the site may
-    // have started a legitimate deployment, and the second reset lands on that one.
-    idempotentHint: false,
-  },
-  handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
-    // The operator's write scope is NOT checked here. It is applied by the registry
-    // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
-    // later one — can be written without it. Nothing below runs unless the write is
-    // in scope.
-    const serverId = requirePathSegment(args["server_id"], "server_id");
-    const siteId = requirePathSegment(args["site_id"], "site_id");
-    const org = await ctx.org.slug();
-
-    await sendWrite(
-      () =>
-        // DELETE, no body, against `…/deployments/status`. The published operation's
-        // `summary` calls this "Update deployment state" and is simply wrong; its
-        // `description` — the contract — reads "Reset the deployment state for the
-        // site." The verb and the description agree, and this is built to them.
-        ctx.client.request<unknown>(
-          "DELETE",
-          `/orgs/${org}/servers/${serverId}/sites/${siteId}/deployments/status`,
-        ),
-      CONFIRM_DEPLOYMENT,
-    );
-
-    return acceptedForProcessing(
-      { server_id: serverId, site_id: siteId },
-      CONFIRM_DEPLOYMENT,
-    );
   },
 };

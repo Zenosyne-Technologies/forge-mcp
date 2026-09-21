@@ -2,7 +2,6 @@ import { z } from "zod";
 import type { Envelope, ListEnvelope, Server } from "../types.js";
 import type { ToolContext, ToolDefinition } from "./index.js";
 import {
-  acceptedForProcessing,
   flag,
   pageShape,
   pagedList,
@@ -11,7 +10,6 @@ import {
   requireList,
   requirePathSegment,
   requireResource,
-  sendWrite,
   text,
   whole,
   withDataNotice,
@@ -240,66 +238,5 @@ export const getServerStatusTool: ToolDefinition = {
         requireResource(response?.data, "server"),
       ),
     });
-  },
-};
-
-/**
- * The only server action this server will ever send.
- *
- * Forge's `ServerAction` enum is `["reboot", "power-cycle"]`, and the difference
- * between them is a graceful restart and pulling the plug on a live box. One
- * character of caller influence over this field is the whole distance between them,
- * so there is no caller influence over it at all: this is a module-level constant, it
- * is not a parameter, not a default, not a schema field and not an enum a caller
- * chooses from, and `rebootServerTool`'s input schema has no argument that reaches
- * it. Exposing `power-cycle` at all is a decision for a separate, reviewable change —
- * not something an argument can reach today.
- */
-const REBOOT_ACTION = "reboot";
-
-/** How a caller finds out whether the reboot this tool asked for actually happened. */
-const CONFIRM_REBOOT =
-  "get_server_status for this server_id — it answers once the server is reachable again";
-
-export const rebootServerTool: ToolDefinition = {
-  name: "reboot_server",
-  title: "Reboot server",
-  description:
-    "Reboots one Forge server. This CHANGES PRODUCTION INFRASTRUCTURE: every site, worker, queue and database on that box goes down while it restarts. Forge reboots asynchronously, so a successful call means the reboot was ACCEPTED — not that the server rebooted, and not that it is back up. This tool cannot tell you either; read get_server_status for the same server_id to see when it is reachable again. Reboot is the only action it can send.",
-  inputSchema: {
-    server_id: z
-      .string()
-      .describe("Forge server id, exactly as returned by list_servers."),
-  },
-  annotations: {
-    readOnlyHint: false,
-    destructiveHint: true,
-    // Not idempotent, and deliberately not annotated as if it were: calling this
-    // twice reboots the box twice, and the second one lands on a server that was
-    // mid-way through coming back from the first.
-    idempotentHint: false,
-  },
-  handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
-    // The operator's write scope is NOT checked here. It is applied by the registry
-    // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
-    // later one — can be written without it. Nothing below runs unless the write is
-    // in scope.
-    const serverId = requirePathSegment(args["server_id"], "server_id");
-    const org = await ctx.org.slug();
-
-    await sendWrite(
-      () =>
-        ctx.client.request<unknown>(
-          "POST",
-          `/orgs/${org}/servers/${serverId}/actions`,
-          // The body is built here, from the constant above and nothing else. No
-          // value from `args` reaches it, so there is no path from a tool argument
-          // to `power-cycle`.
-          { action: REBOOT_ACTION },
-        ),
-      CONFIRM_REBOOT,
-    );
-
-    return acceptedForProcessing({ server_id: serverId }, CONFIRM_REBOOT);
   },
 };
