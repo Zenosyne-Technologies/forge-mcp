@@ -4,6 +4,7 @@ import type { OrganizationResolver } from "../org.js";
 import {
   acceptedForProcessing,
   requirePathSegment,
+  scopeVocabularyFault,
   sendWrite,
   writeScopeRefusal,
 } from "./common.js";
@@ -292,11 +293,31 @@ const registered: ToolDefinition[] = [
  *
  * A read tool is returned untouched — not gated with a check that always passes, so
  * nothing about the read surface depends on this function being right.
+ *
+ * It also REFUSES TO REGISTER a write tool whose arguments it cannot scope, by
+ * throwing while this module loads: the server does not start, and every suite that
+ * imports the registry fails by name. That is deliberate fail-fast, and it is the
+ * opposite of `src/org.ts`'s lazy resolution for a deliberate reason — an
+ * organization lookup is lazy because Forge may be down, while a tool that spells
+ * `site_id` as `siteId` is broken identically on every run and is fixed by editing
+ * this repository. A tool that silently escapes the site allowlist must not be
+ * registrable, and "must not" here means cannot. See `scopeVocabularyFault`.
+ *
+ * Exported so the suite can hand it a definition this repository does not contain
+ * and watch it refuse; exporting it hands out no ungated anything, because all it
+ * does is add the gate.
  */
-function withWriteScope(definition: ToolDefinition): ToolDefinition {
+export function withWriteScope(definition: ToolDefinition): ToolDefinition {
   if (definition.annotations.readOnlyHint === true) return definition;
 
   const { inputSchema, handler } = definition;
+  const fault = scopeVocabularyFault(inputSchema);
+  if (fault !== undefined) {
+    throw new Error(
+      `${definition.name} cannot be registered as a write tool: it ${fault}.`,
+    );
+  }
+
   return {
     ...definition,
     handler: async (args: Record<string, unknown>, ctx: ToolContext) => {

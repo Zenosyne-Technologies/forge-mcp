@@ -8,6 +8,7 @@ import { ForgeClient } from "../src/client.js";
 import { OrganizationResolver } from "../src/org.js";
 import {
   tools,
+  withWriteScope,
   type ToolContext,
   type ToolDefinition,
 } from "../src/tools/index.js";
@@ -20,6 +21,7 @@ import {
   WRITE_OUT_OF_SCOPE_LABEL,
   WRITE_SCOPE_OPERATOR_ACTION,
   emittedForm,
+  scopeVocabularyFault,
   writeScopeRefusal,
   type AcceptedWriteResult,
   type RefusedWriteResult,
@@ -702,6 +704,128 @@ describe("the refusal reads as a settled configuration, not a failure", () => {
     expect(emitted).not.toContain("accepted");
     expect(emitted).not.toContain(ACCEPTED_NOT_DONE_LABEL);
     expect(emitted).not.toContain("confirm_with");
+  });
+});
+
+describe("which allowlists apply is bound to a meaning, not to a spelling", () => {
+  /** A definition shaped like a real write tool, for a schema this repo does not contain. */
+  function writeToolDeclaring(inputSchema: Record<string, z.ZodTypeAny>): ToolDefinition {
+    return {
+      name: "hypothetical_write",
+      title: "Hypothetical write",
+      description: "A write tool that does not exist, used to test registration.",
+      inputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+      },
+      handler: async () => ({ never: "reached" }),
+    };
+  }
+
+  const CANONICAL = { server_id: z.string(), site_id: z.string() };
+
+  /**
+   * Names that address a Forge resource without being the two the gate scopes.
+   *
+   * `siteId` is the demonstrated one: with writes enabled and
+   * FORGE_WRITABLE_SITE_IDS set, it was PERMITTED where its `site_id` twin refused.
+   */
+  const DEVIANT: Array<[string, Record<string, z.ZodTypeAny>]> = [
+    ["siteId", { server_id: z.string(), siteId: z.string() }],
+    ["site", { server_id: z.string(), site: z.string() }],
+    ["site_identifier", { server_id: z.string(), site_identifier: z.string() }],
+    ["serverId", { serverId: z.string(), site_id: z.string() }],
+    ["deployment_id", { ...CANONICAL, deployment_id: z.string() }],
+    ["no server at all", { site_id: z.string() }],
+  ];
+
+  it.each(DEVIANT)("a write tool declaring %s cannot be registered", (_name, inputSchema) => {
+    // Not tolerated and noticed afterwards: the module refuses to load. The server
+    // does not start, and every suite importing the registry fails by name — which
+    // is right for a fault that is deterministic and fixed by editing this repo.
+    expect(() => withWriteScope(writeToolDeclaring(inputSchema))).toThrow(
+      /cannot be registered as a write tool/,
+    );
+  });
+
+  it("refuses the demonstrated bypass instead of permitting it", () => {
+    // The exact call that returned `undefined` — permitted — before this: a tool
+    // spelling its site argument `siteId`, with the site allowlist naming something
+    // else. It is now refused, and the `site_id` twin is refused identically.
+    enableWrites();
+    process.env[WRITABLE_SITES_VAR] = "9999";
+    const args = { server_id: SERVER, siteId: SITE };
+
+    expect(
+      writeScopeRefusal({ server_id: z.string(), siteId: z.string() }, args),
+    ).toBeDefined();
+    expect(
+      writeScopeRefusal({ ...CANONICAL }, { server_id: SERVER, site_id: SITE }),
+    ).toBeDefined();
+  });
+
+  it("fails closed on an unreadable schema even with everything else open", () => {
+    // The second consequence, for a caller that reached around the registry: writes
+    // enabled, no allowlist set at all, and still no. A schema this gate cannot read
+    // is a tool addressing something it was not taught to scope.
+    enableWrites();
+
+    expect(
+      writeScopeRefusal(
+        { server_id: z.string(), siteId: z.string() },
+        { server_id: SERVER, siteId: SITE },
+      ),
+    ).toBeDefined();
+  });
+
+  it("registers a canonical write tool without complaint", () => {
+    enableWrites();
+    expect(() => withWriteScope(writeToolDeclaring(CANONICAL))).not.toThrow();
+    expect(
+      withWriteScope(writeToolDeclaring({ server_id: z.string() })),
+    ).toBeTruthy();
+  });
+
+  it.each([
+    ["content", { ...CANONICAL, content: z.string() }],
+    ["enabled", { ...CANONICAL, enabled: z.boolean() }],
+    ["auto_source", { ...CANONICAL, auto_source: z.boolean() }],
+  ])(
+    "leaves a non-addressing argument like %s alone",
+    (_name, inputSchema) => {
+      // The two tools #13 adds take exactly these. A vocabulary that blocked them
+      // would be a gate that has to be edited for every unrelated argument, and an
+      // argument that addresses nothing is none of this gate's business.
+      expect(scopeVocabularyFault(inputSchema)).toBeUndefined();
+    },
+  );
+
+  it("leaves a read tool's arguments entirely alone", () => {
+    // Read tools are returned untouched, so their names are not this gate's concern
+    // — nothing about the read surface depends on this check being right.
+    const read: ToolDefinition = {
+      ...writeToolDeclaring({ siteId: z.string(), cursor: z.string() }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    };
+
+    expect(() => withWriteScope(read)).not.toThrow();
+  });
+
+  it("is satisfied by every write tool actually registered", () => {
+    // The registry loaded, so this already held — asserted anyway, so the property
+    // is stated where a reader looks for it rather than implied by an import.
+    for (const definition of tools.filter(
+      (candidate) => candidate.annotations.readOnlyHint !== true,
+    )) {
+      expect(scopeVocabularyFault(definition.inputSchema)).toBeUndefined();
+      expect(Object.keys(definition.inputSchema).sort()).toEqual(
+        Object.keys(definition.inputSchema)
+          .filter((key) => ["server_id", "site_id"].includes(key))
+          .sort(),
+      );
+    }
   });
 });
 

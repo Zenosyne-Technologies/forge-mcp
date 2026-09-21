@@ -886,6 +886,84 @@ function withinAllowlist(name: string, raw: unknown): boolean {
 }
 
 /**
+ * The only names a write tool may address a Forge resource by.
+ *
+ * `writeScopeRefusal` decides which allowlists apply by looking for `site_id` in a
+ * tool's declared arguments, and that binds the control to a NAME. A tool declaring
+ * `siteId`, `site` or `site_identifier` addresses a site just as surely, is gated on
+ * the switch and on the server list, and is silently exempt from
+ * `FORGE_WRITABLE_SITE_IDS` — the same failure the gate's own move to the registry
+ * was meant to end, one layer down, and the next write tool is the one that walks
+ * into it.
+ *
+ * So a deviant name is not a thing the gate tolerates and a test notices afterwards.
+ * It is a fault, and it has two consequences, in this order:
+ *
+ *  1. `withWriteScope` in `./index.ts` THROWS while the module is loading, so a tool
+ *     that spells an id differently cannot be registered, cannot be listed, and the
+ *     server does not start. That is right for this fault and would be wrong for a
+ *     Forge outage — the reason `src/org.ts` resolves lazily is that Forge may be
+ *     down, whereas a misspelled argument is deterministic, present on every run,
+ *     and fixed by editing this repository.
+ *  2. `writeScopeRefusal` refuses anyway, for a caller that reaches it around the
+ *     registry. Failing closed is the only safe answer to a schema this gate cannot
+ *     read: it knows the tool addresses SOMETHING it was not taught to scope.
+ *
+ * What it catches: any declared argument that ends in `id` or mentions a server or a
+ * site without being exactly `server_id` or `site_id`, and a write tool that declares
+ * no `server_id` at all — which would leave `FORGE_WRITABLE_SERVER_IDS` unable to
+ * constrain it, a scoping decision that must be made deliberately rather than by
+ * omission. What it does NOT catch: an argument that addresses a site under a name
+ * containing neither "site" nor an id suffix — `domain`, say. That is a synonym
+ * problem, not a spelling one, and nothing mechanical here would see it; it is named
+ * so that the limit of this check is on the page rather than assumed away.
+ *
+ * Arguments that address nothing are untouched, so a write tool may take whatever
+ * else it needs — `content`, `enabled` — without a word from this.
+ */
+const ADDRESSING_ARGUMENTS = new Set(["server_id", "site_id"]);
+
+/** The argument every write in this server addresses a resource through. */
+const SERVER_ARGUMENT = "server_id";
+
+/** Whether a declared name reads as naming a resource this gate has to scope. */
+function readsAsAddressing(key: string): boolean {
+  return /id$/i.test(key) || /server|site/i.test(key);
+}
+
+/**
+ * Reports why a tool's declared arguments cannot be scoped, or `undefined` when they
+ * can.
+ *
+ * Read by `writeScopeRefusal` (which fails closed on a fault) and by
+ * `withWriteScope` (which refuses to register the tool at all). Both from one
+ * function, because two notions of "a name this gate understands" are two notions
+ * that drift — which is the whole defect this closes.
+ *
+ * @param inputSchema the tool's own declared arguments
+ * @returns a phrase completing "this tool …", for a developer-facing build error, or
+ *   `undefined` when every addressing argument is one this gate scopes
+ */
+export function scopeVocabularyFault(
+  inputSchema: ZodRawShape,
+): string | undefined {
+  const declared = Object.keys(inputSchema);
+
+  const deviant = declared.filter(
+    (key) => readsAsAddressing(key) && !ADDRESSING_ARGUMENTS.has(key),
+  );
+  if (deviant.length > 0) {
+    return `declares the argument(s) ${deviant.join(", ")}, which read as naming a Forge resource but are not ${[...ADDRESSING_ARGUMENTS].join(" or ")}. A write tool must address a server and a site under exactly those names, because that is what decides which of FORGE_WRITABLE_SERVER_IDS and FORGE_WRITABLE_SITE_IDS applies to it — a differently spelled site argument would be silently exempt from the site allowlist. Rename the argument, or teach the gate about it deliberately`;
+  }
+
+  if (!declared.includes(SERVER_ARGUMENT)) {
+    return `declares no ${SERVER_ARGUMENT}, so FORGE_WRITABLE_SERVER_IDS could never constrain it. Every write this server performs is addressed to a Forge server; a write that is not needs a deliberate scoping decision rather than an omission`;
+  }
+
+  return undefined;
+}
+
+/**
  * Decides whether this server may perform this write, before a request exists.
  *
  * Applied by the registry in `src/tools/index.ts` to every tool that is not
@@ -928,6 +1006,11 @@ export function writeScopeRefusal(
   inputSchema: ZodRawShape,
   args: Record<string, unknown>,
 ): RefusedWriteResult | undefined {
+  // A schema this gate cannot read is a tool addressing something it was not taught
+  // to scope. `withWriteScope` throws on one at registration, so this is reachable
+  // only from a caller that went around the registry — and the safe answer there is
+  // the same one: no.
+  const understood = scopeVocabularyFault(inputSchema) === undefined;
   const enabled = configuredValue(WRITES_ENABLED_VAR) === WRITES_ENABLED_VALUE;
   const serverInScope = withinAllowlist(WRITABLE_SERVERS_VAR, args["server_id"]);
   // The site list is consulted only by a tool that DECLARES a site. A reboot takes
@@ -942,7 +1025,7 @@ export function writeScopeRefusal(
   // Both lists, not whichever one was reached first: a site-scoped write satisfies
   // the site list AND the server list, because the site sits on the server and a
   // deployment runs there.
-  if (enabled && serverInScope && siteInScope) return undefined;
+  if (understood && enabled && serverInScope && siteInScope) return undefined;
 
   return {
     refusal_notice: WRITE_OUT_OF_SCOPE_LABEL,
