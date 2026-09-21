@@ -52,9 +52,33 @@ no suite can forget to opt in), for every test file:
    from method or timing.
    *What it does not see:* a write issued by a fetch that is neither `fakeFetch` nor
    reached through `ForgeClient` — a stub a test calls directly, holding its own
-   reference. Nothing records that, so nothing checks it. Nor does anything check what
-   a sanctioned reply *contains*: a test that opted in has, by construction, told the
-   code under test that its write succeeded.
+   reference. Nothing records that, so nothing checks it. A hand-written `fetchImpl`
+   that itself calls a sanctioned fake's `fetchImpl` and returns its own response
+   **piggybacks on the sanction**: the excuse is carried by the in-flight
+   `ForgeClient` request's `AsyncLocalStorage` token, not by which function happened
+   to set it, so routing through the sanctioned fake from inside a hand-rolled
+   wrapper excuses the wrapper's own write too. Accepted as the same case as the one
+   above — it takes importing the consent symbol and deliberately routing through the
+   sanctioned fake to get there, which is the determined-test-author case this
+   harness does not defend against. Nor does anything check what a sanctioned reply
+   *contains*: a test that opted in has, by construction, told the code under test
+   that its write succeeded.
+
+   Two more gaps sit on this same check, both older than the mechanism above and
+   neither caused by it — but a write tool's own tests are the first tests able to
+   reach them, so they belong here rather than only in the code that has them:
+   - **A write `ForgeClient` serves and then itself rejects is never recorded as
+     served.** `client-ledger.ts` calls `recordServed()` only after its own call
+     into the client resolves — deliberately, so a test proving a refusal throws is
+     not itself failed by this check — but the same skip applies to a hand-rolled
+     `fetchImpl` answering a POST with `403`/`404`/`422`, exactly the shape a
+     write-path error-mapping test takes. That write never reaches `served` at all,
+     so it is invisible to both locks, not only to `fakeFetch`'s own.
+   - **A write served during module scope or a `beforeAll`, through a hand-rolled
+     `fetchImpl`, is wiped before anything reads it.** The top-level `beforeEach`
+     `setup.ts` installs calls `resetCallLedger()` before every test's own body
+     runs, which clears the record of that write before the `afterEach` check that
+     would otherwise have caught it ever runs.
 
 Both seams are re-asserted after every test — `networkGuardInstalled()` and
 `clientWriteLedgerInstalled()` — because a test that replaces either leaves the rest of
@@ -186,9 +210,11 @@ built at module scope or in a `beforeAll` refuses the first write it is offered 
 why. Without that, the call-site opt-in was a convention: a fake keeps its sanction in a
 closure, and one construction out there armed every test in the file — none of which said
 anything.
-*What it does not see:* a `beforeEach` that builds a fresh one for every test. That call
-is still in the file's diff, with the symbol and the reason in it, but it is not in any
-of the tests it arms, and nothing here tells it apart from a construction inside a test.
+*What it does not see:* a `beforeEach` that builds a fresh one for every test in the
+block it precedes — the whole file for a top-level `beforeEach`, or just that nested
+`describe`'s tests for one declared inside it. That call is still in the file's diff,
+with the symbol and the reason in it, but it is not in any of the tests it arms, and
+nothing here tells it apart from a construction inside a test.
 
 What it does not do is widen anything else. It builds a `Response` in this directory
 exactly as the GET path does, so nothing reaches the network; and every write it answers
@@ -399,6 +425,19 @@ this directory's support files at all.
 - **`integration.smoke.test.ts` must not grow a write call.** It fails the moment its
   source names one. The roadmap's rule is absolute: *no test ever deploys, reboots or
   rewrites a script.* A suite that can mutate production is a suite nobody dares run.
+- **Every `fakeFetchServingWrite` test must also assert `forge.calls`.** `writeAttempt()`
+  correctly refuses to read a fake built this way — it has no refused attempt to hand
+  back — so a test built around a `202` or an error mapping has no one-expression way to
+  check the request the tool actually sent, and nothing here fails if it skips that
+  check. A write tool that posted the right payload to the wrong path would still pass
+  such a test. Assert `forge.calls` by hand in every test that uses
+  `fakeFetchServingWrite`.
+- **A write tool's test body ends up in failure output — keep it boring.** `RecordedCall`
+  carries the request body, and an `attemptWrite()`/`writeAttempt()` assertion compares
+  the whole call, so a failing `toEqual` prints that body verbatim in the diff. That diff
+  is exactly the text a contributor pastes into a tracker comment when asking for help
+  with a failing test. Nothing sensitive belongs in a write tool's test fixtures for this
+  reason alone, independent of any other reason it already didn't.
 
 ## What this file is not
 

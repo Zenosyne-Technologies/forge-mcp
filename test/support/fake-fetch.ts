@@ -419,9 +419,10 @@ export class UnsanctionedWriteError extends Error {
  *    a call-site one only by convention: the sanction lives in a closure, and one
  *    construction armed every test in the file.
  *    *What it does not see:* a `beforeEach` that builds a fresh one for every test in
- *    a file. That call is still in that file, with the symbol and the reason in it,
- *    but it is not in any of the tests it arms, and nothing here distinguishes it from
- *    a construction inside the test body.
+ *    the block it precedes — the whole file for a top-level `beforeEach`, or just that
+ *    nested `describe`'s tests for one declared inside it. That call is still in the
+ *    file, with the symbol and the reason in it, but it is not in any of the tests it
+ *    arms, and nothing here distinguishes it from a construction inside the test body.
  *
  * What it does NOT do is widen either standing guarantee. `globalThis.fetch` is
  * untouched — this never reaches the network any more than `fakeFetch` does — and

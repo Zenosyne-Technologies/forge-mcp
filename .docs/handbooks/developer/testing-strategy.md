@@ -2,7 +2,7 @@
 doc: Test harness strategy
 type: handbook
 status: active
-summary: Why the harness enforces its guarantees at the fetchImpl seam instead of module mocking, how it fits the tool/client architecture, its stated threat model, and what a contributor adding a write tool must do to satisfy it.
+summary: Why the harness enforces its guarantees at the fetchImpl seam instead of module mocking, how it fits the tool/client architecture, its stated threat model, and the design settled on for verifying a write tool without ever sending a write.
 keywords: [testing, harness, fetchImpl, seam, network-guard, write-lock, threat-model, vitest, integration test, stage 3]
 level: code
 audience: developer
@@ -23,7 +23,7 @@ related:
   - "[[organization-resolution]]"
   - "[[error-rendering]]"
 created: 2026-09-03
-updated: 2026-09-03
+updated: 2026-09-22
 ---
 
 # Test harness strategy
@@ -122,36 +122,62 @@ own harness claims for itself. The right question for a reviewer is the one
 `test/README.md` answers per-guard — what does this specific check see, and what would
 slip past it.
 
-## For stage 3: adding a write tool
+## Stage 3: verifying a write without ever sending one
 
-`test/README.md`'s "For stage 3, when the write tools arrive" section is the mechanical
-checklist — which files change and in what order. The reason each of those changes is
-required, rather than optional hardening, is architectural:
+`test/README.md`'s "For stage 3, where the write tools are tested" section is the
+mechanical reference — the two functions, the files they live in, the exact checklist.
+What belongs here is why the harness settled on that particular shape rather than the
+simplest alternative, which would have been teaching `fakeFetch` itself to allow a
+method through:
 
-- **`fakeFetch` refuses every non-GET today because no write tool exists yet.** The
-  refusal is not a permanent policy the harness enforces forever; it is what "no write
-  path is implemented" looks like as a test assertion. The day `src/tools/` grows a
-  write tool, that assertion becomes false by design, and `test/support/fake-fetch.ts`
-  has to change in the same PR that makes it false — not as cleanup after, because
-  until it changes no test can exercise the new tool's success path at all.
-- **The ledger in `test/support/setup.ts` is a second, independent gate on the same
-  fact**, checked in `afterEach` rather than at the seam. This is deliberate
-  duplication: the invariant that matters — *zero writes reached the client this test
-  used* — is asserted twice, at two different points a change could break it, so that
-  loosening `fakeFetch` alone does not silently open the door. A write tool's tests pass
-  only once both files agree writes are now expected and validated.
-- **`error-mapping.test.ts` will need new rows the moment a write path introduces a
+- **The default stayed absolute instead of growing an opt-out.** `fakeFetch` still
+  refuses every non-GET, with no parameter at any call site that would let it answer
+  one. The opt-in is a *different, separately named* function,
+  `fakeFetchServingWrite()`. Keeping the common case unconditional means a write tool's
+  ordinary test is written the same way a read tool's always has been — construct the
+  request, let the seam answer or refuse it, assert what comes back — and the refusal
+  itself becomes the assertion (`attemptWrite()`), rather than every write-tool test
+  having to remember to ask for the same guarantee a read tool gets for free.
+- **The escape hatch had to be identity-scoped, not shape-scoped, and that took a
+  second pass.** The first version excused a write by counting sanctioned writes of the
+  same method within a time window — a match on *what the request looked like*, not
+  *which* request it was. A plain `Promise.all` of a hand-rolled POST and a sanctioned
+  one was enough to excuse the hand-rolled write, because nothing else recorded it once
+  the count matched. An `AsyncLocalStorage` token carried through the exact
+  `ForgeClient` request the sanctioned fake answered fixed this: the client wrapper in
+  `test/support/client-ledger.ts` reads back its own request's token instead of asking
+  whether a write of the same shape was served somewhere nearby, so two writes of the
+  same method in flight at once no longer confuse it.
+- **The opt-in had to expire with the test that made it, not the file that holds it.**
+  A sanction is a value closed over by the fake's `fetchImpl`; without an expiry, one
+  construction at module scope or in a `beforeAll` would answer writes for every test in
+  the file, none of which had opted into anything. The fake now stamps the ledger epoch
+  it was built in, and the harness's own `beforeEach` advances that epoch before every
+  test, so a stale fake refuses the first write it is offered instead of quietly serving
+  it.
+- **Neither standing guarantee moved.** `globalThis.fetch` stays untouched throughout —
+  the sanctioned reply is a `Response` built inside the harness, and no write ever gets
+  a route to a socket — and the second lock still hard-fails on any served write it
+  cannot trace to a sanctioned identity, including one built by a hand-rolled
+  `fetchImpl` that piggybacks on the sanctioned fake from inside its own wrapper.
+  `test/README.md` records the exact shapes this leaves uncovered — a stub a test calls
+  directly and never routes through `fakeFetch` or `ForgeClient`, a write `ForgeClient`
+  serves and then itself rejects before the ledger can record it as served, and a write
+  served during module scope or a `beforeAll` that the first `beforeEach` clears before
+  any check reads it. None of them are new: the seam this harness checks was always
+  *`fetch` reached through the client*, never every possible way to reach the network.
+- **`error-mapping.test.ts` still needs new rows the moment a write path introduces a
   status `describeHttpFailure` didn't previously branch on** (`409`, `423`, and
-  similar) — because the scan reads branches out of `src/errors.ts` itself, a write
-  tool that needs new error handling drags its own test requirement in behind it
+  similar) — the scan reads branches out of `src/errors.ts` itself, so a write tool
+  that needs new error handling drags its own test requirement in behind it
   automatically, provided the new branch is written in one of the shapes the scanner
-  understands.
-- **`integration.smoke.test.ts` is architecturally barred from ever growing a write
-  call**, independent of what the other guards allow. `test/support/read-only.ts`
-  lists the mutating tool names by hand and the suite scans its own source for them;
-  this is the one guard in the harness that stays absolute rather than tracking what
-  the product currently does, because the smoke test's entire value is running against
-  a real account, and a real account is not a place this project's tests get to
+  understands. This part of the original plan held unchanged.
+- **`integration.smoke.test.ts` stayed architecturally barred from ever growing a write
+  call**, independent of what the other guards allow. `test/support/read-only.ts` lists
+  the mutating tool names by hand and the suite scans its own source for them; this is
+  the one guard in the harness that stays absolute rather than tracking what the
+  product currently does, because the smoke test's entire value is running against a
+  real account, and a real account is not a place this project's tests get to
   experiment on.
 
 ## No admin-facing surface
