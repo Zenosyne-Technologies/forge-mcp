@@ -19,9 +19,11 @@
  *    cannot reach: a `202 Accepted` the tool reads, and write-path error mapping.
  *    Nothing leaves the process either way; the reply is built in the harness.
  *    `fakeFetch` still refuses a write at the seam; the client wrapper is still the
- *    independent second lock, and it excuses only the request whose own fetch was the
- *    sanctioned fake — so a write answered by a hand-rolled `fetchImpl`, in any test,
- *    still fails it.
+ *    independent second lock, and it excuses only the request the sanctioned fake told
+ *    it (by an `AsyncLocalStorage` token, not by method or timing) it had answered — so
+ *    a write answered by a hand-rolled `fetchImpl`, in any test and even concurrently
+ *    with a sanctioned one, still fails it. A sanctioned fake's licence also ends with
+ *    the test that built it, which is what `resetCallLedger()` below moves on.
  *
  * Neither is a sandbox, and neither tries to be. See test/README.md, "What these guards
  * are for": they catch the honest mistake — the client built with no `fetchImpl`, the

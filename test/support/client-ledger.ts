@@ -21,11 +21,7 @@
  * test/README.md, "What these guards are for".
  */
 import { ForgeClient } from "../../src/client.js";
-import {
-  recordAttempt,
-  recordServed,
-  sanctionedServedWrites,
-} from "./fake-fetch.js";
+import { recordAttempt, recordServed, trackClientRequest } from "./fake-fetch.js";
 
 type ClientRequest = typeof ForgeClient.prototype.request;
 
@@ -48,15 +44,22 @@ let installed: ClientRequest | null = null;
  * something replaced the method, it wraps whatever is there now, so a test that
  * restores its own spy in an `afterEach` is not punished for the order hooks run in.
  *
- * WHY IT ASKS WHETHER THE WRITE WAS SANCTIONED. `fakeFetchServingWrite()` may answer a
- * write, and it records what it answered as sanctioned. This wrapper records the SAME
- * write again, one layer up, from its own arguments — a second object the sanction
- * does not cover, which would then fail the after-each check and make the sanctioned
- * helper useless. So it asks a narrow question: did a sanctioned write of this method
- * get served while THIS request was in flight? Only then is its own record excused.
- * A hand-rolled `fetchImpl` answering a POST serves no sanctioned write, so its record
- * is not excused and the test that did it still fails — which is the whole point of
- * the second lock.
+ * WHY IT ASKS WHETHER THE WRITE WAS SANCTIONED, AND HOW. `fakeFetchServingWrite()`
+ * may answer a write, and records what it answered as sanctioned. This wrapper records
+ * the SAME write again, one layer up, from its own arguments — a second object the
+ * sanction does not cover, which would fail the after-each check and make the
+ * sanctioned helper useless. So each request runs inside `trackClientRequest()`, which
+ * carries a token for that request in an `AsyncLocalStorage`; the sanctioned seam sets
+ * a flag on the token of the request it is answering, and this wrapper reads back its
+ * own token. That is identity: the fake says which request it served, and nothing is
+ * inferred from method or timing.
+ *
+ * It used to compare the number of sanctioned writes before and after the call and
+ * match on method — a match on SHAPE inside a window. Two same-method writes that
+ * overlapped meant a hand-rolled `fetchImpl`'s write was excused by somebody else's
+ * sanction and vanished from `unsanctionedWrites()` altogether, since nothing else
+ * records that write. A plain `Promise.all` reproduced it. The token cannot be
+ * confused that way, however many requests are in flight.
  */
 export function installClientWriteLedger(): void {
   if (installed !== null && ForgeClient.prototype.request === installed) return;
@@ -72,12 +75,10 @@ export function installClientWriteLedger(): void {
     const call =
       body === undefined ? { url: path, method } : { url: path, method, body };
     recordAttempt(call);
-    const sanctionedBefore = sanctionedServedWrites().length;
-    const result = await original.call(this, method, path, body);
-    const servedBySanctionedFake = sanctionedServedWrites()
-      .slice(sanctionedBefore)
-      .some((sanctionedCall) => sanctionedCall.method === method);
-    recordServed(call, servedBySanctionedFake);
+    const { result, sanctionedWrite } = await trackClientRequest(() =>
+      original.call(this, method, path, body),
+    );
+    recordServed(call, sanctionedWrite);
     return result;
   };
 

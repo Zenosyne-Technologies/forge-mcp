@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 
 import { describeRequestTarget, resolveRequestMethod } from "./http-method.js";
@@ -97,6 +98,53 @@ const served: RecordedCall[] = [];
 const sanctioned = new Set<RecordedCall>();
 const sanctionedOrder: RecordedCall[] = [];
 
+/**
+ * Which test's ledger this is, counted up by `resetCallLedger()`.
+ *
+ * A fake built by `fakeFetchServingWrite()` captures the epoch it was built in and
+ * serves a write only while that epoch is current. Without it, the consent token was a
+ * call-site opt-in only by convention: the fake keeps its sanction in a closure, so one
+ * construction at module scope or in `beforeAll` armed every test in the file, none of
+ * which said anything. The epoch makes "opted into by THIS test" mechanical.
+ */
+let ledgerEpoch = 0;
+
+/**
+ * The `ForgeClient` request currently in flight, and whether a sanctioned helper
+ * answered a write for IT.
+ *
+ * This is the identity the second lock needs. `client-ledger.ts` records one call of
+ * its own per request — a different object from the one the fake recorded — and must
+ * decide whether ITS call was the sanctioned one. It used to ask whether a sanctioned
+ * write of the same method had been served while it was in flight, which is a match on
+ * SHAPE inside a time window: two writes of the same method overlapping meant a
+ * hand-rolled `fetchImpl`'s write was excused by somebody else's sanction, and since
+ * nothing else records that write, it left `unsanctionedWrites()` entirely and the
+ * after-each check passed. `AsyncLocalStorage` carries a token per request instead, so
+ * the fake marks the exact request it is answering, however many run at once.
+ */
+interface InFlightClientRequest {
+  sanctionedWrite: boolean;
+}
+
+const inFlight = new AsyncLocalStorage<InFlightClientRequest>();
+
+/**
+ * Run one `ForgeClient` request under its own identity, and report whether a
+ * sanctioned helper answered a write for that request.
+ *
+ * Called only by `test/support/client-ledger.ts`. The flag comes back on the request
+ * that was actually answered by `fakeFetchServingWrite()` and on no other, under
+ * arbitrary concurrency — there is no window and no method comparison.
+ */
+export async function trackClientRequest<T>(
+  run: () => Promise<T>,
+): Promise<{ result: T; sanctionedWrite: boolean }> {
+  const request: InFlightClientRequest = { sanctionedWrite: false };
+  const result = await inFlight.run(request, run);
+  return { result, sanctionedWrite: request.sanctionedWrite };
+}
+
 /** Every call any fake was asked for since the last reset, refused ones included. */
 export function attemptedCalls(): readonly RecordedCall[] {
   return attempted;
@@ -150,10 +198,12 @@ export function recordServed(call: RecordedCall, sanctionedWrite = false): void 
 /**
  * The writes a sanctioned helper answered since the last reset, in order.
  *
- * `test/support/client-ledger.ts` reads the length of this before and after one
- * `ForgeClient.request` to decide whether the fetch behind THAT request was the
- * sanctioned fake — which is how the client's own record of the same write gets
- * excused without excusing anything else in the same test.
+ * A reader for tests that want to assert what was deliberately served — one write
+ * appears here twice, once from the seam that answered it and once from the client
+ * wrapper above it. Nothing decides anything from this list: the client wrapper learns
+ * which request was sanctioned from `trackClientRequest()`, by identity. An earlier
+ * version had it compare lengths and methods across its own in-flight window, and that
+ * excused writes it had never served.
  */
 export function sanctionedServedWrites(): readonly RecordedCall[] {
   return sanctionedOrder;
@@ -174,12 +224,19 @@ export function unsanctionedWrites(): readonly RecordedCall[] {
   );
 }
 
-/** Called between tests by `test/support/setup.ts`. */
+/**
+ * Called between tests by `test/support/setup.ts`.
+ *
+ * Bumping the epoch is what ends a sanctioned fake's licence: whatever one a previous
+ * test built stops serving writes here, rather than carrying its closure into tests
+ * that never opted into anything.
+ */
 export function resetCallLedger(): void {
   attempted.length = 0;
   served.length = 0;
   sanctioned.clear();
   sanctionedOrder.length = 0;
+  ledgerEpoch += 1;
 }
 
 /**
@@ -218,12 +275,17 @@ function recordedBody(init?: RequestInit): unknown {
  * `sanction` is the reason a write may be answered, and `null` for every ordinary
  * fake. Private: the two public faces are `fakeFetch()`, which cannot be given one,
  * and `fakeFetchServingWrite()`, which cannot be built without one.
+ *
+ * A sanction is stamped with the ledger epoch it was built in, and is spent when that
+ * epoch ends — see `resetCallLedger()`. That is what confines the opt-in to the test
+ * that wrote it instead of to the file that holds it.
  */
 function buildFake(
   reply: Reply | ((call: RecordedCall, index: number) => Reply),
   sanction: string | null,
 ): FakeFetch {
   const calls: RecordedCall[] = [];
+  const sanctionedInEpoch = ledgerEpoch;
 
   const fetchImpl = (async (input: unknown, init?: RequestInit) => {
     // Resolved by the shared rule, not by reading `init`: a `Request` carries its own
@@ -244,7 +306,20 @@ function buildFake(
       if (sanction === null) {
         throw new WriteAttemptError(call.method, call.url);
       }
+      if (sanctionedInEpoch !== ledgerEpoch) {
+        throw new UnsanctionedWriteError(
+          `A ${call.method} to ${call.url} was offered to a write-serving fake that ` +
+            `was built in a PREVIOUS test — at module scope, in a beforeAll, or left ` +
+            `over from the test that made it ("${sanction}"). Serving a write is ` +
+            `opted into by the test that needs it: build the fake inside that test.`,
+        );
+      }
       recordServed(call, true);
+      // And tell the request this is being served for — not "a request of the same
+      // method somewhere in this window" — so the client wrapper above can excuse its
+      // own record of THIS write and nothing else.
+      const request = inFlight.getStore();
+      if (request) request.sanctionedWrite = true;
     } else {
       served.push(call);
     }
@@ -334,15 +409,26 @@ export class UnsanctionedWriteError extends Error {
  * 1. It is a separate exported function with a name that says what it does, so it is
  *    legible in a diff without opening the file.
  * 2. `consent` must be the `WRITE_IS_SERVED_ON_PURPOSE` symbol, which has to be
- *    imported and named AT THE CALL SITE. There is no flag, no environment variable
- *    and no `beforeEach` mode: opting in for a file, or for a run, is not possible.
+ *    imported and named AT THE CALL SITE. There is no flag and no environment
+ *    variable, so a run cannot be put into a write-serving mode.
  * 3. `because` must say why, in the call, where the reviewer reads it.
+ * 4. The sanction is spent when the test that built it ends. It carries the ledger
+ *    epoch it was built in, and `resetCallLedger()` — which `setup.ts` calls before
+ *    every test — moves that on, so a fake built at module scope or in `beforeAll`
+ *    refuses the first write it is offered and says why. Without this the opt-in was
+ *    a call-site one only by convention: the sanction lives in a closure, and one
+ *    construction armed every test in the file.
+ *    *What it does not see:* a `beforeEach` that builds a fresh one for every test in
+ *    a file. That call is still in that file, with the symbol and the reason in it,
+ *    but it is not in any of the tests it arms, and nothing here distinguishes it from
+ *    a construction inside the test body.
  *
  * What it does NOT do is widen either standing guarantee. `globalThis.fetch` is
  * untouched — this never reaches the network any more than `fakeFetch` does — and
- * every write it answers is recorded as sanctioned by identity, so a write served by
- * anything else in the same test still lands in `unsanctionedWrites()` and still fails
- * that test.
+ * every write it answers is recorded as sanctioned by identity: the recorded call
+ * object itself, and the in-flight `ForgeClient` request it was answering. A write
+ * served by anything else, in the same test or overlapping it, still lands in
+ * `unsanctionedWrites()` and still fails that test.
  */
 export function fakeFetchServingWrite(
   consent: typeof WRITE_IS_SERVED_ON_PURPOSE,

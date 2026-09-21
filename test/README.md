@@ -45,8 +45,11 @@ no suite can forget to opt in), for every test file:
    helper answered, and fails the test on anything left. That check covers any injected
    fetch used through the client: `setup.ts` wraps `ForgeClient.prototype.request`, so a
    hand-rolled `fetchImpl` that answers a write fails the test that made it — including
-   in a test that also used the sanctioned helper, because the excuse is scoped to the
-   exact calls that helper answered, by object identity, and not to the test.
+   in a test that also used the sanctioned helper, and including when the two overlap.
+   The excuse is scoped by identity twice over: to the recorded call object the helper
+   answered, and to the in-flight `ForgeClient` request it answered it for, which the
+   helper marks through an `AsyncLocalStorage` token rather than anything inferring it
+   from method or timing.
    *What it does not see:* a write issued by a fetch that is neither `fakeFetch` nor
    reached through `ForgeClient` — a stub a test calls directly, holding its own
    reference. Nothing records that, so nothing checks it. Nor does anything check what
@@ -171,17 +174,27 @@ const forge = fakeFetchServingWrite(
 );
 ```
 
-The opt-in is at the **call site** and nowhere else — no flag, no environment variable,
-no mode set in `beforeEach`, so it cannot be turned on for a file or for a run.
-`WRITE_IS_SERVED_ON_PURPOSE` is a unique `Symbol`: it has to be imported to be spelled,
-a symbol with the same description is a different symbol, and TypeScript types the
-parameter as that symbol, so passing anything else does not compile. The reason string
-is required and is read by the reviewer, in the call.
+The opt-in is at the **call site**: no flag and no environment variable, so a run cannot
+be put into a write-serving mode. `WRITE_IS_SERVED_ON_PURPOSE` is a unique `Symbol` — it
+has to be imported to be spelled, a symbol with the same description is a different
+symbol, and TypeScript types the parameter as that symbol, so passing anything else does
+not compile. The reason string is required and is read by the reviewer, in the call.
 
-What it does not do is widen anything. It builds a `Response` in this directory exactly
-as the GET path does, so nothing reaches the network; and every write it answers is
-recorded as sanctioned **by object identity**, so the after-each check keeps failing on
-a write answered by anything else in the same test. If you find yourself reaching for it
+**The sanction is spent when the test that built the fake ends.** It carries the ledger
+epoch it was built in, and `resetCallLedger()` moves that on before every test, so a fake
+built at module scope or in a `beforeAll` refuses the first write it is offered and says
+why. Without that, the call-site opt-in was a convention: a fake keeps its sanction in a
+closure, and one construction out there armed every test in the file — none of which said
+anything.
+*What it does not see:* a `beforeEach` that builds a fresh one for every test. That call
+is still in the file's diff, with the symbol and the reason in it, but it is not in any
+of the tests it arms, and nothing here tells it apart from a construction inside a test.
+
+What it does not do is widen anything else. It builds a `Response` in this directory
+exactly as the GET path does, so nothing reaches the network; and every write it answers
+is excused **by identity** — the recorded call object, and the in-flight `ForgeClient`
+request it was answering — so the after-each check keeps failing on a write answered by
+anything else in the same test, concurrent or not. If you find yourself reaching for this
 to avoid writing an attempt-assertion, that is the case it is not for.
 
 ### If a test needs the network
@@ -236,7 +249,7 @@ check sees; none of them sees more than that.
 |---|---|---|
 | Offline | `harness.test.ts` → "the default suite cannot reach the network" | Calls the real API through `globalThis.fetch` and requires the refusal, including through a `ForgeClient` built with no `fetchImpl` — the mistake that actually happens — and from module scope and `beforeAll`. `fetch` only: `node:http` is a different door. |
 | No writes | `harness.test.ts` → "no test performs a write of any kind" | Attempts POST/PUT/PATCH/DELETE at the seam, on a `Request` object, with a non-string method, and through `ForgeClient`, and requires each to be refused and never served. A write answered by a hand-rolled `fetchImpl` *used through the client* is caught by the ledger; one issued by a stub a test calls directly is not seen at all. |
-| Writes are verified, not sent | `harness.test.ts` → "a write is verified by its attempt, and never sent" | Proves the attempt-assertion catches a wrong method, a wrong path and a wrong body; that the sanctioned helper serves a 202 and 403/404/422 and nothing else; that it cannot be built without the opt-in; that an uninjected client still meets the network guard on a POST; and that a write served outside the helper still fails its test, *in the very test that used the helper*. |
+| Writes are verified, not sent | `harness.test.ts` → "a write is verified by its attempt, and never sent" | Proves the attempt-assertion catches a wrong method, a wrong path and a wrong body; that the sanctioned helper serves a 202 and 403/404/422 and nothing else; that it cannot be built without the opt-in, nor used from a previous test (module scope, `beforeAll`); that an uninjected client still meets the network guard on a POST; and that a write served outside the helper still fails its test — in the very test that used the helper, and when the two overlap under `Promise.all`. |
 | Ledger still installed | `harness.test.ts` → "the client write ledger is checked as the fetch guard is" | The wrapper on `ForgeClient.prototype.request` is compared against the one that was installed, after every test. Catches a `vi.spyOn` or an assignment; a replacement that deliberately forwarded to the original would pass. |
 | Real `fetch` | `harness.test.ts` → "only the integration smoke test can obtain the real fetch" | `claimRealFetch()` reads its own **stack text** and refuses a caller whose stack does not name `integration.smoke.test`, and refuses every caller unless `FORGE_MCP_INTEGRATION=1`, recording each claim it grants. That catches an ordinary import from another suite, and keeps `npm test` from holding a network handle at all. It is text, not an identity: a caller determined to forge a stack can, and this does not stop it. |
 | No credentials | `harness.test.ts` → "no fixture carries a credential" | See below for exactly what is scanned. |
@@ -361,19 +374,24 @@ this directory's support files at all.
 - **The second lock was not relaxed, only taught the difference.** The after-each check
   in `test/support/setup.ts` still hard-asserts that **zero** non-GET requests were
   served — by the fake or by any fetch used through `ForgeClient` — except the exact
-  calls the sanctioned helper answered, matched by object identity. A hand-rolled
-  `fetchImpl` that answers a POST fails its test as it always did, even in a test that
-  legitimately used the helper a line earlier. `harness.test.ts` proves that case.
+  calls the sanctioned helper answered, matched by identity: the recorded call object,
+  and the in-flight request the helper marks through an `AsyncLocalStorage` token. A
+  hand-rolled `fetchImpl` that answers a POST fails its test as it always did, even in a
+  test that legitimately used the helper a line earlier and even when the two writes
+  overlap. `harness.test.ts` proves both cases, the second with a plain `Promise.all` —
+  it is the regression test for a version of this that matched on method inside a time
+  window and excused a write it had never served.
 - **A write test must not simply clear the ledger.** `resetCallLedger()` is called in
-  exactly two tests today, both in `harness.test.ts` and both demonstrations of the
-  lock: "catches a write served by a hand-rolled fetchImpl the fake's ledger never sees"
-  and "still catches a write served outside the sanctioned helper, in the very test that
-  used it". Each deliberately gets a POST answered to prove the lock sees it, and must
-  then clear the evidence or fail its own after-each check. Anywhere else it is a guard
-  being switched off rather than answered — and it is the guard the sanctioned helper
-  exists so that nobody needs to switch off. **Nothing enforces that**: it is a
-  convention this paragraph states and review upholds, and a third call to it would go
-  unnoticed by the suite.
+  exactly three tests today, all in `harness.test.ts` and all demonstrations of the
+  lock: "catches a write served by a hand-rolled fetchImpl the fake's ledger never
+  sees", "still catches a write served outside the sanctioned helper, in the very test
+  that used it", and "does not excuse a hand-rolled write merely because a sanctioned
+  one overlapped it". Each deliberately gets an unsanctioned write answered to prove the
+  lock reports it, and must then clear the evidence or fail its own after-each check.
+  Anywhere else it is a guard being switched off rather than answered — and it is the
+  guard the sanctioned helper exists so that nobody needs to switch off. **Nothing
+  enforces that**: it is a convention this paragraph states and review upholds, and a
+  fourth call to it would go unnoticed by the suite.
 - **`error-mapping.test.ts` will need rows** for any status a write path introduces
   (`409`, `423`). The source-parsing check fails until they exist *if the branch is
   written in a shape the scan reads* — the list is above — and reports the branch as
