@@ -727,27 +727,83 @@ describe("which allowlists apply is bound to a meaning, not to a spelling", () =
   const CANONICAL = { server_id: z.string(), site_id: z.string() };
 
   /**
-   * Names that address a Forge resource without being the two the gate scopes.
+   * A name built to render as `site_id` while being no such thing.
    *
-   * `siteId` is the demonstrated one: with writes enabled and
-   * FORGE_WRITABLE_SITE_IDS set, it was PERMITTED where its `site_id` twin refused.
+   * Cyrillic U+0455, U+0435 and U+0456 for `s`, `e` and `i`. It contains no ASCII
+   * "site" and no ASCII "id", so every text rule here read it as an ordinary
+   * non-addressing argument and let the tool register — and `"site_id" in
+   * inputSchema` is false, so FORGE_WRITABLE_SITE_IDS never applied to it. Written
+   * as escapes rather than as the glyphs, because a reviewer must be able to SEE
+   * that this is the point of the test.
    */
-  const DEVIANT: Array<[string, Record<string, z.ZodTypeAny>]> = [
-    ["siteId", { server_id: z.string(), siteId: z.string() }],
-    ["site", { server_id: z.string(), site: z.string() }],
-    ["site_identifier", { server_id: z.string(), site_identifier: z.string() }],
-    ["serverId", { serverId: z.string(), site_id: z.string() }],
-    ["deployment_id", { ...CANONICAL, deployment_id: z.string() }],
-    ["no server at all", { site_id: z.string() }],
+  const HOMOGLYPH_SITE_ID = "\u0455it\u0435_\u0456d";
+
+  /**
+   * Names that cannot be registered, each with the reason it must be refused FOR.
+   *
+   * The reason is asserted, not just the refusal: a check that rejects the right
+   * names for the wrong reason is one whose message misleads the developer who has
+   * to act on it, and it is how a narrowing later regresses without a test noticing.
+   *
+   * `siteId` is the demonstrated bypass — with writes enabled and
+   * FORGE_WRITABLE_SITE_IDS set it was PERMITTED where its `site_id` twin refused.
+   * It is refused here for its characters rather than for its meaning, which is the
+   * smaller and more checkable claim: an argument name in this codebase is lower
+   * snake_case, and `siteId` is not.
+   */
+  const DEVIANT: Array<[string, Record<string, z.ZodTypeAny>, RegExp]> = [
+    ["siteId", { server_id: z.string(), siteId: z.string() }, /characters an argument name may use/],
+    ["serverId", { serverId: z.string(), site_id: z.string() }, /characters an argument name may use/],
+    ["SITE_ID", { server_id: z.string(), SITE_ID: z.string() }, /characters an argument name may use/],
+    ["a homoglyph site_id", { server_id: z.string(), [HOMOGLYPH_SITE_ID]: z.string() }, /characters an argument name may use/],
+    ["site", { server_id: z.string(), site: z.string() }, /read as naming a Forge resource/],
+    ["site_identifier", { server_id: z.string(), site_identifier: z.string() }, /read as naming a Forge resource/],
+    ["siteid", { server_id: z.string(), siteid: z.string() }, /read as naming a Forge resource/],
+    ["deployment_id", { ...CANONICAL, deployment_id: z.string() }, /read as naming a Forge resource/],
+    ["no server at all", { site_id: z.string() }, /declares no server_id/],
   ];
 
-  it.each(DEVIANT)("a write tool declaring %s cannot be registered", (_name, inputSchema) => {
-    // Not tolerated and noticed afterwards: the module refuses to load. The server
-    // does not start, and every suite importing the registry fails by name — which
-    // is right for a fault that is deterministic and fixed by editing this repo.
-    expect(() => withWriteScope(writeToolDeclaring(inputSchema))).toThrow(
-      /cannot be registered as a write tool/,
-    );
+  it.each(DEVIANT)(
+    "a write tool declaring %s cannot be registered",
+    (_name, inputSchema, because) => {
+      // Not tolerated and noticed afterwards: the module refuses to load. The server
+      // does not start, and every suite importing the registry fails by name — which
+      // is right for a fault that is deterministic and fixed by editing this repo.
+      expect(() => withWriteScope(writeToolDeclaring(inputSchema))).toThrow(
+        /cannot be registered as a write tool/,
+      );
+      expect(() => withWriteScope(writeToolDeclaring(inputSchema))).toThrow(
+        because,
+      );
+    },
+  );
+
+  it("prints a homoglyph name as code points, not as what it resembles", () => {
+    // The whole difficulty of this one is that it LOOKS right. A message quoting the
+    // name back would say "site_id is not site_id"; this says which characters are
+    // not the letters they resemble.
+    const fault = scopeVocabularyFault({
+      server_id: z.string(),
+      [HOMOGLYPH_SITE_ID]: z.string(),
+    });
+
+    expect(fault).toContain("\\u0455it\\u0435_\\u0456d");
+    expect(fault).toContain("lower-case ASCII letters, digits and underscores only");
+    // States what is permitted rather than enumerating what is confusable — the
+    // answer #26 already reached, for the same reason.
+    expect(fault).toContain("cannot be enumerated");
+  });
+
+  it("fails closed for a homoglyph name at the gate as well", () => {
+    // The off-registry half: writes enabled, no allowlist set at all, and still no.
+    enableWrites();
+
+    expect(
+      writeScopeRefusal(
+        { server_id: z.string(), [HOMOGLYPH_SITE_ID]: z.string() },
+        { server_id: SERVER, [HOMOGLYPH_SITE_ID]: SITE },
+      ),
+    ).toBeDefined();
   });
 
   it("refuses the demonstrated bypass instead of permitting it", () => {
@@ -801,6 +857,38 @@ describe("which allowlists apply is bound to a meaning, not to a spelling", () =
       expect(scopeVocabularyFault(inputSchema)).toBeUndefined();
     },
   );
+
+  /**
+   * Ordinary words an argument might legitimately be called, every one of which this
+   * check used to reject.
+   *
+   * `/id$/i` read `valid`, `uuid`, `grid`, `void` and `did` as identifiers, and
+   * `/site/i` read `website`, `composite` and `insite` as sites — nine build errors
+   * telling a developer to rename something that is not wrong. A check whose value
+   * rests on being trusted cannot cry wolf: that is the check somebody edits in a
+   * hurry, and the edit is made under deadline by someone who has just decided it is
+   * noise. Matching WORDS rather than substrings is what clears them, and this list
+   * is here so the narrowing cannot silently regress.
+   */
+  it.each([
+    "valid",
+    "invalid",
+    "uuid",
+    "grid",
+    "hybrid",
+    "paid",
+    "void",
+    "avoid",
+    "did",
+    "website",
+    "composite",
+    "insite",
+    "source",
+  ])("does not fault an ordinary argument named %s", (name) => {
+    expect(
+      scopeVocabularyFault({ server_id: z.string(), [name]: z.string() }),
+    ).toBeUndefined();
+  });
 
   it("leaves a read tool's arguments entirely alone", () => {
     // Read tools are returned untouched, so their names are not this gate's concern

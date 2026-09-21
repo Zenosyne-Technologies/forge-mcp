@@ -909,14 +909,17 @@ function withinAllowlist(name: string, raw: unknown): boolean {
  *     registry. Failing closed is the only safe answer to a schema this gate cannot
  *     read: it knows the tool addresses SOMETHING it was not taught to scope.
  *
- * What it catches: any declared argument that ends in `id` or mentions a server or a
- * site without being exactly `server_id` or `site_id`, and a write tool that declares
- * no `server_id` at all — which would leave `FORGE_WRITABLE_SERVER_IDS` unable to
+ * What it catches: any declared argument whose NAME reads as naming a resource this
+ * gate scopes without being exactly `server_id` or `site_id`; any argument name built
+ * from characters outside the permitted set; and a write tool that declares no
+ * `server_id` at all — which would leave `FORGE_WRITABLE_SERVER_IDS` unable to
  * constrain it, a scoping decision that must be made deliberately rather than by
  * omission. What it does NOT catch: an argument that addresses a site under a name
- * containing neither "site" nor an id suffix — `domain`, say. That is a synonym
- * problem, not a spelling one, and nothing mechanical here would see it; it is named
- * so that the limit of this check is on the page rather than assumed away.
+ * that neither carries "site" as a word nor starts with it — `domain`, or a
+ * run-together `primarysite`. Telling `primarysite` from `composite` needs a
+ * dictionary, not a rule; that is a synonym problem rather than a spelling one, and
+ * it is named here so the limit of this check is on the page rather than assumed
+ * away.
  *
  * Arguments that address nothing are untouched, so a write tool may take whatever
  * else it needs — `content`, `enabled` — without a word from this.
@@ -926,9 +929,73 @@ const ADDRESSING_ARGUMENTS = new Set(["server_id", "site_id"]);
 /** The argument every write in this server addresses a resource through. */
 const SERVER_ARGUMENT = "server_id";
 
-/** Whether a declared name reads as naming a resource this gate has to scope. */
+/** The resource words this gate scopes, as words rather than as substrings. */
+const ADDRESSED_RESOURCES = ["server", "site"];
+
+/**
+ * The characters an argument name may be built from — an ALLOWLIST, and deliberately
+ * the same answer #26 reached about upstream text.
+ *
+ * `ѕitе_іd`, with Cyrillic U+0455, U+0435 and U+0456, contains no ASCII "site" and no
+ * ASCII "id". Every check below reads it as an ordinary non-addressing argument, so
+ * the tool registers and `"site_id" in inputSchema` is false — and it renders
+ * identically to `site_id` in any review that would have caught it. Enumerating the
+ * confusable characters is the losing half of that trade, for the reason #26 already
+ * settled: the set of things that look like an `s` is not closeable. So what is
+ * PERMITTED is stated instead, and it is stated narrowly — lower-case ASCII, digits
+ * and underscore, which is what every argument in this server is already spelled in.
+ *
+ * It is checked FIRST, because every rule after it reasons about the text of a name,
+ * and reasoning about text whose characters have not been established is how a name
+ * gets read as one thing and rendered as another. A consequence worth knowing: a
+ * camel-cased `siteId` faults here rather than below, which is the honest reason —
+ * an argument name in this codebase is lower snake_case, and that is a smaller,
+ * checkable claim than "it means a site".
+ */
+const PERMITTED_ARGUMENT_NAME = /^[a-z0-9_]+$/;
+
+/**
+ * Whether a declared name reads as naming a resource this gate has to scope.
+ *
+ * Matched on WORDS, not on substrings. `/site/i` over the whole name faults
+ * `website`, `composite` and `insite`, and `/id$/i` faults `valid`, `uuid`, `grid`,
+ * `void` and `did` — every one of them a legitimate argument a write tool might take,
+ * and every one of them a build error telling the developer to rename something that
+ * is not wrong. A check whose value rests on a developer trusting it cannot cry wolf:
+ * that is the check somebody edits in a hurry.
+ *
+ * So the name is split into its words on `_` — which is all that is needed, because
+ * `PERMITTED_ARGUMENT_NAME` has already established there is nothing else in it — and
+ * a word is matched whole. `website` has no `site` word any more than `class` has an
+ * `ass` word. The one addition is a leading-resource test, so a run-together
+ * `siteid` or `serverref` is still caught: nothing that legitimately begins with
+ * "site" or "server" is about anything else.
+ */
 function readsAsAddressing(key: string): boolean {
-  return /id$/i.test(key) || /server|site/i.test(key);
+  const words = key.split("_").filter((word) => word !== "");
+  return (
+    words.includes("id") ||
+    ADDRESSED_RESOURCES.some((resource) => words.includes(resource)) ||
+    ADDRESSED_RESOURCES.some((resource) => key.startsWith(resource))
+  );
+}
+
+/**
+ * Renders a rejected argument name so a developer can see what is wrong with it.
+ *
+ * A name that renders as `site_id` and is not `site_id` is exactly the case this
+ * message exists for, so the characters that are not permitted are printed as their
+ * code points rather than as themselves: `\u0455it\u0435_\u0456d` says in one line
+ * what "this is not site_id" could not.
+ */
+function nameForMessage(key: string): string {
+  return [...key]
+    .map((character) =>
+      /[a-z0-9_]/.test(character)
+        ? character
+        : `\\u${(character.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")}`,
+    )
+    .join("");
 }
 
 /**
@@ -948,6 +1015,14 @@ export function scopeVocabularyFault(
   inputSchema: ZodRawShape,
 ): string | undefined {
   const declared = Object.keys(inputSchema);
+
+  // First, because everything after this reasons about the TEXT of a name.
+  const unspellable = declared.filter(
+    (key) => !PERMITTED_ARGUMENT_NAME.test(key),
+  );
+  if (unspellable.length > 0) {
+    return `declares the argument(s) ${unspellable.map(nameForMessage).join(", ")}, whose names are not spelled in the characters an argument name may use: lower-case ASCII letters, digits and underscores only. Any character printed above as \\uXXXX is not the ASCII character it may resemble — a name that RENDERS as site_id while containing one would read as canonical in review and be exempt from FORGE_WRITABLE_SITE_IDS. What is permitted is stated rather than what is confusable, because the set of things that look like an ASCII letter cannot be enumerated. Spell the name in ASCII`;
+  }
 
   const deviant = declared.filter(
     (key) => readsAsAddressing(key) && !ADDRESSING_ARGUMENTS.has(key),
