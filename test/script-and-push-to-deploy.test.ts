@@ -586,8 +586,16 @@ describe("a 200 is an outcome, not an acceptance", () => {
     )) as AppliedWriteResult;
 
     expect(result.wrote["auto_source"]).toBe(reported);
-    expect(forge.calls.length).toBe(1);
-    expect(forge.calls[0]?.method).toBe("PUT");
+    // The whole call, not merely its method: the state a result REPORTS and the
+    // body it SENT are the two halves of this, and a test asserting one of them
+    // would pass on an implementation that reported a state it did not send.
+    expect(forge.calls).toEqual([
+      {
+        url: SCRIPT_URL,
+        method: "PUT",
+        body: { content: PLAIN_SCRIPT, ...extra },
+      },
+    ]);
   });
 
   it("copies nothing out of the 200 body into the agent's context", async () => {
