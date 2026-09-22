@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { z, type ZodRawShape } from "zod";
 
 import { ForgeError } from "../errors.js";
@@ -1223,6 +1225,88 @@ export function acceptedForProcessing(
   };
 }
 
+/* ------------------------------------------- the capability the gate hands down
+ *
+ * `withWriteScope` keys off `annotations.readOnlyHint`, which is a claim a tool
+ * makes about ITSELF. A definition that annotates itself read-only is returned
+ * untouched — correctly, because the read surface must not depend on the gate — so
+ * its handler runs with no scope check in front of it, and until this it could issue
+ * a POST anyway. That is not hypothetical: a definition of exactly that shape sent a
+ * real server-action request during the security review of `#42`, with writes
+ * disabled. The annotation and the behaviour were coupled by nothing, in either
+ * direction.
+ *
+ * This couples them in the direction that matters. The gate runs the handler inside
+ * an `AsyncLocalStorage`, and `sendWrite` refuses to send anything when it finds no
+ * store: a handler that reaches a write without having come through the gate cannot
+ * complete one, whatever it annotated itself as. It is the construction
+ * `test/support/client-ledger.ts` already uses for this shape of problem — two
+ * layers that cannot see each other, correlated by a token carried with the call
+ * rather than by something inferring the relationship afterwards.
+ *
+ * THE STORE CARRIES `true` AND NOTHING ELSE. Not the tool's name, not its arguments,
+ * not the scope decision the gate reached. The only question `sendWrite` asks is
+ * whether a gate ran in this call's async context, so presence IS the whole signal;
+ * anything else in there would be a second copy of state that already has an owner,
+ * and a value a later reader would be tempted to make a decision from. The tool name
+ * in the fault below comes from the caller instead, because the case the fault
+ * describes is precisely the one where no gate ran and the store is therefore empty.
+ *
+ * What this is NOT is a defence against code that means it. `withinWriteGate` is
+ * exported because the registry in `./index.ts` has to call it, so anything already
+ * running in this process can call it too — as it can call `ctx.client.request`
+ * directly and never come near either. This closes the ACCIDENT: a write tool
+ * annotated read-only, a handler that grew a write path later, a definition copied
+ * from the wrong neighbour.
+ */
+const writeGate = new AsyncLocalStorage<true>();
+
+/**
+ * Run one gated handler inside the write gate's async context.
+ *
+ * Called by `withWriteScope` in `./index.ts` and by nothing else in this codebase.
+ * The context propagates across every `await` the handler performs, so the
+ * organization lookup and the request itself are still inside it.
+ *
+ * @param run The already-scope-checked handler invocation.
+ * @returns Whatever the handler resolves to.
+ */
+export function withinWriteGate<T>(run: () => Promise<T>): Promise<T> {
+  return writeGate.run(true, run);
+}
+
+/**
+ * What a developer is told when a handler reaches `sendWrite` ungated.
+ *
+ * Addressed to a developer, like `scopeVocabularyFault` and unlike
+ * `WRITE_OUT_OF_SCOPE_LABEL`: this is a defect in this repository, reachable only by
+ * editing it, and fixed by editing it. It is thrown as a plain `Error` rather than a
+ * `ForgeError`, which is what keeps it out of a model's context entirely —
+ * `renderToolFailure` quotes a `ForgeError`'s message and answers anything else with
+ * `Unexpected failure in <tool>.` — so this text may name the tool. It names nothing
+ * else: no argument, no id, no environment value, no organization.
+ *
+ * Every clause is aimed at the misreading that would otherwise follow:
+ *
+ *  - **"a defect in this repository"**, "not a Forge error", "nothing was sent" — so
+ *    the reader does not go looking at Forge, at the token, or at the environment.
+ *  - **"not a transient failure and not one to retry"** — the thing that must NOT
+ *    happen is a retry loop against production, and the one reader who might attempt
+ *    it is a model that got this far.
+ *  - **the cause, stated plainly** — a tool annotated `readOnlyHint: true` is handed
+ *    through `withWriteScope` untouched, so its handler never passed the operator's
+ *    write scope; if it writes, it writes unscoped.
+ *  - **both fixes, named** — annotate the tool `readOnlyHint: false` so the scope
+ *    applies to it, or stop the handler writing. There is no third option, and in
+ *    particular "call `withinWriteGate` yourself" is not one.
+ *
+ * @param tool The tool's own `name`, the only thing this message identifies.
+ * @returns The fault message, for a thrown `Error`.
+ */
+export function ungatedWriteFault(tool: string): string {
+  return `${tool} reached sendWrite without passing the write scope gate, so nothing was sent to Forge. This is a defect in this repository, not a Forge error, not a transient failure and not one to retry. withWriteScope gates a tool only when its annotations.readOnlyHint is false; a tool annotated readOnlyHint: true is registered untouched, so this handler never had the operator's write scope applied to it and its write would have been unscoped. Fix the tool, not the call: annotate it readOnlyHint: false so FORGE_WRITES_ENABLED and the id allowlists apply to it, or stop its handler writing.`;
+}
+
 /**
  * Send one write, and classify what comes back by whether Forge answered at all.
  *
@@ -1247,11 +1331,27 @@ export function acceptedForProcessing(
  * `status === undefined` is the test for the second case rather than the error's
  * type, because a `ForgeError` without a status is raised by this codebase before or
  * instead of an HTTP exchange, and that is precisely the "we do not know" case.
+ *
+ * THE CAPABILITY CHECK IS THE FIRST STATEMENT, and deliberately OUTSIDE the `try`.
+ * Before, because the whole point is that `send` is never called: an ungated write
+ * must not reach the network, so there is nothing to classify. Outside, because the
+ * `catch` below turns anything thrown into "Forge never answered this write, so its
+ * outcome is UNKNOWN" — which for this fault would be three lies in one sentence
+ * (Forge was never asked, the outcome is known and it is "nothing happened", and the
+ * message invites the reader to go and establish state that did not change), and it
+ * would reach a model, because that one is a `ForgeError`.
+ *
+ * @param tool The calling tool's own `name`, used only by `ungatedWriteFault`.
+ * @param send Issues the request. Called only once the gate is proven to have run.
+ * @param confirm_with The read-back that resolves an unknown outcome.
  */
 export async function sendWrite(
+  tool: string,
   send: () => Promise<unknown>,
   confirm_with: string,
 ): Promise<void> {
+  if (writeGate.getStore() === undefined) throw new Error(ungatedWriteFault(tool));
+
   try {
     await send();
   } catch (error) {

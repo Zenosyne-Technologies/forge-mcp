@@ -1,23 +1,42 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 
 import { ForgeClient } from "../src/client.js";
+import { ForgeError, renderToolFailure } from "../src/errors.js";
 import { OrganizationResolver } from "../src/org.js";
-import { tools, type ToolContext } from "../src/tools/index.js";
+import {
+  tools,
+  withWriteScope,
+  type ToolContext,
+  type ToolDefinition,
+} from "../src/tools/index.js";
+import {
+  sendWrite,
+  ungatedWriteFault,
+  WRITE_OUT_OF_SCOPE_LABEL,
+} from "../src/tools/common.js";
 import { fakeFetch, type FakeFetch } from "./support/fake-fetch.js";
 
 /**
  * What a tool ANNOTATES about itself, against what its handler DOES.
  *
  * `ToolDefinition` lets any handler carry any annotation, and until this file
- * nothing checked the two against each other. The first defect it closes is a tool
- * annotated `readOnlyHint: true` whose handler writes: the annotation is what a host
- * reads to decide whether to demand confirmation before a production mutation, so a
- * wrong one does not mislabel the tool, it removes the confirmation from exactly the
- * call that needed it.
+ * nothing checked the two against each other in either direction. Two defects, one
+ * theme — a control is only as good as the thing it keys off:
  *
- * Every test here is driven from the registry, never from a list of tool names: a
- * hand-written list checks membership, and membership is exactly what the author of
- * the offending tool would have updated on the way past.
+ *  1. A tool annotated `readOnlyHint: true` whose handler writes. The annotation is
+ *     what a host reads to decide whether to demand confirmation before a production
+ *     mutation, so a wrong one does not mislabel the tool, it removes the
+ *     confirmation from exactly the call that needed it.
+ *  2. A tool annotated `readOnlyHint: true` whose handler reaches `sendWrite`.
+ *     `withWriteScope` returns such a definition untouched — correctly, because the
+ *     read surface must not depend on the gate — so the operator's write scope never
+ *     ran in front of it.
+ *
+ * Every test here is driven from the registry or from a definition built in the
+ * test, never from a list of tool names: a hand-written list checks membership, and
+ * membership is exactly what the author of the offending tool would have updated on
+ * the way past.
  */
 
 /** Obviously fake. A real Forge credential never enters this repository. */
@@ -108,4 +127,127 @@ describe("a tool annotated read-only issues nothing but GETs", () => {
       );
     },
   );
+});
+
+describe("a handler cannot reach sendWrite without the gate having run", () => {
+  /**
+   * The tool this repository does not contain, and must not be able to contain: a
+   * write with a read-only annotation.
+   *
+   * It constructs in three lines and type-checks, which is the whole problem.
+   * `withWriteScope` hands it straight back — `readOnlyHint: true` — so no scope
+   * check, no allowlist and no vocabulary check ever ran in front of it. What stops
+   * it is the capability `withWriteScope` gives only to the handlers it gates.
+   */
+  function writeAnnotatedReadOnly(): ToolDefinition {
+    return {
+      name: "pretend_read_tool",
+      title: "Pretend read tool",
+      description: "Annotates itself read-only and reboots a server.",
+      inputSchema: { server_id: z.string() },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+      },
+      handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+        await sendWrite(
+          "pretend_read_tool",
+          () =>
+            ctx.client.request<unknown>(
+              "POST",
+              `/orgs/${ORG}/servers/${String(args["server_id"])}/actions`,
+              { action: "reboot" },
+            ),
+          "nothing, because this must never be reached",
+        );
+        return { reboot: "accepted" };
+      },
+    };
+  }
+
+  it("refuses the write and sends nothing, with writes fully enabled", async () => {
+    // Enabled, and both allowlists left unset — every environment condition the
+    // operator's gate tests is satisfied. This tool still cannot write, because the
+    // reason it cannot is that the gate never looked at it.
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+    const forge = fakeFetch({ body: {} });
+    const definition = withWriteScope(writeAnnotatedReadOnly());
+
+    const error = await definition
+      .handler({ server_id: SERVER }, contextFor(forge))
+      .then(() => undefined)
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(
+      ungatedWriteFault("pretend_read_tool"),
+    );
+    // Nothing was attempted — not refused at the seam, not recorded, not built.
+    // `sendWrite` never calls `send`, so no request exists to refuse.
+    expect(forge.calls).toEqual([]);
+  });
+
+  it("names the tool and the cause, and reads as a defect rather than a retry", () => {
+    const fault = ungatedWriteFault("pretend_read_tool");
+
+    // Developer-facing, like the vocabulary fault: it names the tool, the gate it
+    // missed, the annotation that caused it, and both ways to fix the tool.
+    expect(fault).toContain("pretend_read_tool");
+    expect(fault).toContain("write scope gate");
+    expect(fault).toContain("readOnlyHint: true");
+    expect(fault).toContain("readOnlyHint: false");
+    expect(fault).toContain("nothing was sent to Forge");
+    expect(fault).toContain("not one to retry");
+    // Not the operator refusal, which is a state rather than a defect, and not the
+    // unknown-outcome text, which asks the reader to go and check production.
+    expect(fault).not.toContain(WRITE_OUT_OF_SCOPE_LABEL);
+    expect(fault).not.toContain("UNKNOWN");
+  });
+
+  it("never reaches a model, because it is not a ForgeError", async () => {
+    /*
+     * The reason this message is allowed to name the tool at all. `renderToolFailure`
+     * quotes a `ForgeError`'s own words and answers everything else with a fixed
+     * sentence, so a plain `Error` is developer-facing by construction: the detail
+     * goes to whoever is reading stderr and the transcript, and the model is told
+     * only that the tool failed — which is the truth, and carries no instruction it
+     * could act on.
+     */
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+    const forge = fakeFetch({ body: {} });
+    const definition = withWriteScope(writeAnnotatedReadOnly());
+
+    const error = await definition
+      .handler({ server_id: SERVER }, contextFor(forge))
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).not.toBeInstanceOf(ForgeError);
+    expect(renderToolFailure(error, "pretend_read_tool")).toBe(
+      JSON.stringify("Unexpected failure in pretend_read_tool."),
+    );
+  });
+
+  it("leaves a gated write tool able to write, which is the point", async () => {
+    // The complement, driven from the registry: whatever the capability check costs,
+    // it must cost the correctly-annotated tools nothing. Each one is run with its
+    // scope open and asserted to have built exactly one non-GET request, refused at
+    // the seam rather than sent.
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+    const mutating = tools.filter(
+      (candidate) => candidate.annotations.readOnlyHint !== true,
+    );
+    expect(mutating.length).toBeGreaterThan(0);
+
+    for (const definition of mutating) {
+      const forge = fakeFetch({ body: {} });
+
+      await definition
+        .handler({ server_id: SERVER, site_id: SITE }, contextFor(forge))
+        .catch(() => undefined);
+
+      expect(forge.calls.length).toBe(1);
+      expect(forge.calls[0]?.method).not.toBe("GET");
+    }
+  });
 });

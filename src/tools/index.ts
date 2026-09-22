@@ -6,6 +6,7 @@ import {
   requirePathSegment,
   scopeVocabularyFault,
   sendWrite,
+  withinWriteGate,
   writeScopeRefusal,
 } from "./common.js";
 import {
@@ -133,6 +134,7 @@ const rebootServerTool: ToolDefinition = {
     const org = await ctx.org.slug();
 
     await sendWrite(
+      "reboot_server",
       () =>
         ctx.client.request<unknown>(
           "POST",
@@ -193,6 +195,7 @@ const deploySiteTool: ToolDefinition = {
     const org = await ctx.org.slug();
 
     await sendWrite(
+      "deploy_site",
       () =>
         // No body. The published operation declares none, and a tool that invented
         // one — a branch, a commit — would be sending a field Forge does not read
@@ -241,6 +244,7 @@ const resetDeploymentStateTool: ToolDefinition = {
     const org = await ctx.org.slug();
 
     await sendWrite(
+      "reset_deployment_state",
       () =>
         // DELETE, no body, against `…/deployments/status`. The published operation's
         // `summary` calls this "Update deployment state" and is simply wrong; its
@@ -303,6 +307,14 @@ const registered: ToolDefinition[] = [
  * this repository. A tool that silently escapes the site allowlist must not be
  * registrable, and "must not" here means cannot. See `scopeVocabularyFault`.
  *
+ * It also hands the gated handler a CAPABILITY, which is the half of this that a
+ * read-only annotation used to escape. `withinWriteGate` runs the inner handler
+ * inside an `AsyncLocalStorage` that `sendWrite` requires, so the gate is enforced at
+ * the point of writing as well as at registration: a definition that annotates itself
+ * `readOnlyHint: true` is still returned untouched — but its handler now cannot
+ * complete a write, because it never received the capability. See the block above
+ * `withinWriteGate` in `./common.ts`.
+ *
  * Exported so the suite can hand it a definition this repository does not contain
  * and watch it refuse; exporting it hands out no ungated anything, because all it
  * does is add the gate.
@@ -323,7 +335,7 @@ export function withWriteScope(definition: ToolDefinition): ToolDefinition {
     handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
       const refused = writeScopeRefusal(inputSchema, args);
       if (refused) return refused;
-      return handler(args, ctx);
+      return withinWriteGate(() => handler(args, ctx));
     },
   };
 }
