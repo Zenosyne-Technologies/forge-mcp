@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 import { z, type ZodRawShape } from "zod";
 
 import { ForgeError } from "../errors.js";
@@ -228,6 +230,61 @@ export function requirePathSegment(raw: unknown, field: string): string {
     );
   }
   return value;
+}
+
+/**
+ * Reads one argument, and only when the caller's own object carries it.
+ *
+ * `args[name]` is an ordinary property lookup, so on an argument the caller OMITTED
+ * it walks the prototype chain to `Object.prototype` and answers whatever is there:
+ * `Object.prototype.site_id = "5"` turned `deploy_site.handler({ server_id: "1" })`
+ * — a call that otherwise refuses, because an absent id is on no allowlist and is
+ * not a usable path segment — into `POST …/servers/1/sites/5/deployments`. An
+ * omission became an addressed write, to an id no caller named.
+ *
+ * It is the defect `environmentValue` already closes for `process.env`, one layer
+ * over, and it gets the same answer for the same reason: presence is `Object.hasOwn`
+ * and nothing else. Neither is reachable today — the MCP SDK rejects a missing
+ * required argument before a handler runs, verified, and nothing in this process
+ * pollutes a prototype: the only `JSON.parse` is on an upstream response body, and
+ * nothing merges or spreads parsed input into an object. Both are closed anyway,
+ * because the cost is one call and what they flip is "refuse" to "write".
+ *
+ * THE WRITE PATH READS THIS WAY AND THE READ PATH DOES NOT, deliberately. What a
+ * polluted prototype buys on a read is a wrong read — a listing of a server nobody
+ * asked for, bounded and projected like any other — and what it buys here is a
+ * production mutation addressed by a value no caller supplied. If you are unifying
+ * the two, unify them towards this one.
+ *
+ * @param args the arguments as the model sent them
+ * @param field the argument's name
+ * @returns the value the caller actually supplied, or `undefined`
+ */
+function argumentValue(
+  args: Record<string, unknown>,
+  field: string,
+): unknown {
+  return Object.hasOwn(args, field) ? args[field] : undefined;
+}
+
+/**
+ * Reads one addressing argument off a write's own arguments and validates it.
+ *
+ * The pairing exists so the correct read is the convenient one: a write tool that
+ * reaches for `requirePathSegment(args["site_id"], "site_id")` is one prototype key
+ * away from addressing a write nobody asked for, and the way to stop that being
+ * written again is for the shorter spelling to be the safe one.
+ *
+ * @param args the arguments as the model sent them
+ * @param field the argument's name, also used for the failure message
+ * @returns the identifier, safe to splice into a Forge API path
+ * @throws ForgeError when the caller supplied no such argument, or an unusable one
+ */
+export function pathArgument(
+  args: Record<string, unknown>,
+  field: string,
+): string {
+  return requirePathSegment(argumentValue(args, field), field);
 }
 
 export interface PageArgs {
@@ -1136,7 +1193,14 @@ export function writeScopeRefusal(
   // the same one: no.
   const understood = scopeVocabularyFault(inputSchema) === undefined;
   const enabled = configuredValue(WRITES_ENABLED_VAR) === WRITES_ENABLED_VALUE;
-  const serverInScope = withinAllowlist(WRITABLE_SERVERS_VAR, args["server_id"]);
+  // Own properties only, on both ids — see `argumentValue`. An argument the caller
+  // omitted must read as absent here, because absent is what fails closed; read
+  // through the prototype chain it reads as whatever was planted there, and the
+  // allowlist then matches a value no caller supplied.
+  const serverInScope = withinAllowlist(
+    WRITABLE_SERVERS_VAR,
+    argumentValue(args, "server_id"),
+  );
   // The site list is consulted only by a tool that DECLARES a site. A reboot takes
   // down every site on the box and names none of them, so narrowing SITES must not
   // read as narrowing that — an operator who wants reboots narrowed names servers.
@@ -1144,7 +1208,7 @@ export function writeScopeRefusal(
   // absent id is on no list.
   const siteInScope =
     !("site_id" in inputSchema) ||
-    withinAllowlist(WRITABLE_SITES_VAR, args["site_id"]);
+    withinAllowlist(WRITABLE_SITES_VAR, argumentValue(args, "site_id"));
 
   // Both lists, not whichever one was reached first: a site-scoped write satisfies
   // the site list AND the server list, because the site sits on the server and a
@@ -1223,6 +1287,139 @@ export function acceptedForProcessing(
   };
 }
 
+/* ------------------------------------------- the capability the gate hands down
+ *
+ * `withWriteScope` keys off `annotations.readOnlyHint`, which is a claim a tool
+ * makes about ITSELF. A definition that annotates itself read-only is returned
+ * untouched — correctly, because the read surface must not depend on the gate — so
+ * its handler runs with no scope check in front of it, and until this it could issue
+ * a POST anyway. That is not hypothetical: a definition of exactly that shape sent a
+ * real server-action request during the security review of `#42`, with writes
+ * disabled. The annotation and the behaviour were coupled by nothing, in either
+ * direction.
+ *
+ * This couples them in the direction that matters. The gate runs the handler inside
+ * an `AsyncLocalStorage`, and `sendWrite` refuses to send anything unless it finds
+ * the capability there: a handler that reaches a write without having come through
+ * the gate cannot complete one, whatever it annotated itself as. It is the
+ * construction `test/support/client-ledger.ts` already uses for this shape of
+ * problem — two layers that cannot see each other, correlated by a token carried
+ * with the call rather than by something inferring the relationship afterwards.
+ *
+ * THE STORE CARRIES THE GATED TOOL'S NAME, AND NOTHING ELSE — no arguments, no
+ * organization, not the scope decision the gate reached. It carried `true` first,
+ * on the reasoning that presence was the whole signal and that a value in the store
+ * is a value a later reader will be tempted to make a DECISION from. That second
+ * half is a sound instinct and worth keeping; it simply does not apply to what is
+ * held here, because the name is COMPARED FOR EQUALITY and never otherwise read.
+ * Nothing branches on which tool it names, nothing is projected from it, and it
+ * reaches a string only on the throwing path, quoted into a developer-facing fault.
+ * If you are about to put a second field in here, the instinct applies to that one.
+ *
+ * Presence alone was not enough, because a CAPABILITY THAT ONLY HAS TO BE PRESENT IS
+ * DELEGABLE. The store follows the call chain, so a correctly gated handler that
+ * invokes another definition's handler hands its capability to that handler too —
+ * and the security gate reproduced the consequence: a gated `outer_write` declaring
+ * only `server_id`, delegating to a read-annotated definition that writes to a site,
+ * issued `POST …/sites/999/deploy` with `FORGE_WRITABLE_SITE_IDS=5` set. The site
+ * list was not applied to the wrong tool. It was never consulted at all, because
+ * `writeScopeRefusal` reads which lists apply off the OUTER tool's `inputSchema` and
+ * that schema declares no `site_id`. Delegation does not widen an allowlist; it
+ * deletes one from the decision. So the capability is bound to the tool it was
+ * issued for: `sendWrite` requires the held name to be its own caller's, and a write
+ * performed under another tool's gate is refused exactly as an ungated one is.
+ *
+ * It also makes the tool name `sendWrite` is given self-checking. It is passed as a
+ * literal at each call site, and a literal that does not match the definition it sits
+ * in throws on that tool's first write — which `test/write-tools.test.ts` performs
+ * for every write tool this server has.
+ *
+ * What this is NOT is a defence against code that means it. `withinWriteGate` is
+ * exported because the registry in `./index.ts` has to call it, so anything already
+ * running in this process can call it with any name it likes — as it can call
+ * `ctx.client.request` directly and never come near either. This closes the
+ * ACCIDENT: a write tool annotated read-only, a handler that grew a write path
+ * later, a definition copied from the wrong neighbour, a write delegated to a helper
+ * that is scoped by nobody.
+ */
+const writeGate = new AsyncLocalStorage<string>();
+
+/**
+ * Run one gated handler inside the write gate's async context.
+ *
+ * Called by `withWriteScope` in `./index.ts` and by nothing else in this codebase.
+ * The context propagates across every `await` the handler performs, so the
+ * organization lookup and the request itself are still inside it — and, because it
+ * propagates, it reaches anything that handler goes on to call, which is why
+ * `sendWrite` checks WHOSE capability it found rather than only that it found one.
+ *
+ * @param tool The gated definition's own `name`, compared by `sendWrite`.
+ * @param run The already-scope-checked handler invocation.
+ * @returns Whatever the handler resolves to.
+ */
+export function withinWriteGate<T>(
+  tool: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  return writeGate.run(tool, run);
+}
+
+/**
+ * What a developer is told when a handler reaches `sendWrite` without its own gate.
+ *
+ * Addressed to a developer, like `scopeVocabularyFault` and unlike
+ * `WRITE_OUT_OF_SCOPE_LABEL`: this is a defect in this repository, reachable only by
+ * editing it, and fixed by editing it. IT IS THROWN AS A PLAIN `Error`, AND THAT IS
+ * WHAT CONTAINS IT — `renderToolFailure` quotes a `ForgeError`'s message and answers
+ * everything else with `Unexpected failure in <tool>.`, so a plain `Error` reaches
+ * stderr and the transcript while the model is told only that the tool failed. Raise
+ * this on a `ForgeError` subclass later and every word below lands in a model's
+ * context instead. That is the one property to preserve if this path is ever
+ * rewritten; it is why this text may name a tool at all, and it names nothing else —
+ * no argument, no id, no environment value, no organization.
+ *
+ * Three ways to arrive, and they are different defects with different fixes, so they
+ * get different sentences:
+ *
+ *  - **No name.** `sendWrite` was handed something that is not a tool name at all —
+ *    a constants lookup that missed, an index into a `Record<string, string>`, a
+ *    name threaded through a variable that turned out `undefined`. It is named
+ *    FIRST, before either case below, because with no name there is nothing to
+ *    compare and no honest way to describe the other two: rendering the name into
+ *    "undefined reached sendWrite" would read as a bug in this message rather than
+ *    as the defect it is reporting. Types do not settle this on their own — the
+ *    parameter is `string`, and the value that reproduced it came from a call site
+ *    that type-checked.
+ *  - **No capability at all.** The tool is annotated `readOnlyHint: true`, so
+ *    `withWriteScope` handed it back untouched and the operator's write scope never
+ *    ran in front of it. Fix: annotate it `readOnlyHint: false`, or stop it writing.
+ *  - **Another tool's capability.** A gated handler invoked this one, so the write
+ *    was scoped — against the DELEGATING tool's `inputSchema`, which is how an
+ *    allowlist stops being consulted rather than being applied. Fix: register the
+ *    write as its own gated tool. A mistyped literal in the `sendWrite` call lands
+ *    here too, and is named so the reader checks it.
+ *
+ * Both share the clauses aimed at the misreading that would otherwise follow: "a
+ * defect in this repository", "not a Forge error", "nothing was sent" — so nobody
+ * goes looking at Forge, at the token or at the environment — and "not a transient
+ * failure and not one to retry", because the thing that must not happen is a retry
+ * loop against production, and the one reader who might attempt it is a model that
+ * somehow got this far.
+ *
+ * @param tool The tool's own `name`, as it passed it to `sendWrite`.
+ * @param held The name the gate in force was issued for, when there was one.
+ * @returns The fault message, for a thrown `Error`.
+ */
+export function ungatedWriteFault(tool: string, held?: string): string {
+  if (typeof tool !== "string" || tool.trim() === "") {
+    return `A write was attempted with no tool name, so nothing was sent to Forge. This is a defect in this repository, not a Forge error, not a transient failure and not one to retry. sendWrite is given the name of the tool performing the write and compares it against the capability the registry's gate issued for that tool, so a call that supplies no name supplies nothing to compare: whatever produced it — a constants lookup that missed, an index into a record, a name threaded through a variable — did not produce a tool name. Fix the call: pass the name the tool's own definition declares, spelled the same way.`;
+  }
+  if (held === undefined) {
+    return `${tool} reached sendWrite without passing the write scope gate, so nothing was sent to Forge. This is a defect in this repository, not a Forge error, not a transient failure and not one to retry. withWriteScope gates a tool only when its annotations.readOnlyHint is false; a tool annotated readOnlyHint: true is registered untouched, so this handler never had the operator's write scope applied to it and its write would have been unscoped. Fix the tool, not the call: annotate it readOnlyHint: false so FORGE_WRITES_ENABLED and the id allowlists apply to it, or stop its handler writing.`;
+  }
+  return `${tool} reached sendWrite holding the write scope gate of ${held} rather than its own, so nothing was sent to Forge. This is a defect in this repository, not a Forge error, not a transient failure and not one to retry. A gate scopes the tool it gated and no other: which allowlists apply is read from that tool's own inputSchema, so a write reached by delegation is scoped by the arguments of whichever tool was called first — and an allowlist the delegating tool does not declare, FORGE_WRITABLE_SITE_IDS for a tool declaring no site_id, is then not consulted at all rather than merely applied to the wrong id. Fix the tools, not the call: every write belongs to a registered tool of its own, gated on the arguments it actually addresses, and a handler does not perform another tool's write. If ${tool} IS the tool this handler belongs to, the name passed to sendWrite does not match the definition it sits in.`;
+}
+
 /**
  * Send one write, and classify what comes back by whether Forge answered at all.
  *
@@ -1247,11 +1444,44 @@ export function acceptedForProcessing(
  * `status === undefined` is the test for the second case rather than the error's
  * type, because a `ForgeError` without a status is raised by this codebase before or
  * instead of an HTTP exchange, and that is precisely the "we do not know" case.
+ *
+ * THE CAPABILITY CHECK IS THE FIRST STATEMENT, and deliberately OUTSIDE the `try`.
+ * Before, because the whole point is that `send` is never called: an ungated write
+ * must not reach the network, so there is nothing to classify. Outside, because the
+ * `catch` below turns anything thrown into "Forge never answered this write, so its
+ * outcome is UNKNOWN" — which for this fault would be three lies in one sentence
+ * (Forge was never asked, the outcome is known and it is "nothing happened", and the
+ * message invites the reader to go and establish state that did not change), and it
+ * would reach a model, because that one is a `ForgeError`.
+ *
+ * It compares rather than merely checks presence: the capability propagates down the
+ * call chain, so "some gate ran" is a question a delegated write answers yes to. See
+ * the block above `withinWriteGate`.
+ *
+ * THE ABSENCE OF A CAPABILITY IS TESTED ON ITS OWN, ahead of the comparison, and the
+ * disjunct is not redundant. `held` is `undefined` when no gate is in force, so a
+ * caller that also supplied no name made `held !== tool` FALSE and was granted the
+ * write — the one input for which this guarantee failed open, and in the direction
+ * everything here argues against. `sendWrite(undefined as unknown as string, …)`
+ * type-checks at a call site that reads an expression rather than a literal, which
+ * is what the next write tool's registry entry is most likely to do. So no
+ * capability is a refusal on its own terms, whatever the caller passed, and the
+ * comparison only decides WHOSE capability it is.
+ *
+ * @param tool The calling tool's own `name`, compared against the gate in force.
+ * @param send Issues the request. Called only once this tool's gate is proven.
+ * @param confirm_with The read-back that resolves an unknown outcome.
  */
 export async function sendWrite(
+  tool: string,
   send: () => Promise<unknown>,
   confirm_with: string,
 ): Promise<void> {
+  const held = writeGate.getStore();
+  if (held === undefined || held !== tool) {
+    throw new Error(ungatedWriteFault(tool, held));
+  }
+
   try {
     await send();
   } catch (error) {

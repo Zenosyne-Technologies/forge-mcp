@@ -3,9 +3,10 @@ import type { ForgeClient } from "../client.js";
 import type { OrganizationResolver } from "../org.js";
 import {
   acceptedForProcessing,
-  requirePathSegment,
+  pathArgument,
   scopeVocabularyFault,
   sendWrite,
+  withinWriteGate,
   writeScopeRefusal,
 } from "./common.js";
 import {
@@ -129,10 +130,11 @@ const rebootServerTool: ToolDefinition = {
     // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
     // later one — can be written without it. Nothing below runs unless the write is
     // in scope.
-    const serverId = requirePathSegment(args["server_id"], "server_id");
+    const serverId = pathArgument(args, "server_id");
     const org = await ctx.org.slug();
 
     await sendWrite(
+      "reboot_server",
       () =>
         ctx.client.request<unknown>(
           "POST",
@@ -188,11 +190,12 @@ const deploySiteTool: ToolDefinition = {
     // in scope.
     // Both segments are settled before anything is sent, exactly as on the read
     // path — and it matters more here, because the request they build is a write.
-    const serverId = requirePathSegment(args["server_id"], "server_id");
-    const siteId = requirePathSegment(args["site_id"], "site_id");
+    const serverId = pathArgument(args, "server_id");
+    const siteId = pathArgument(args, "site_id");
     const org = await ctx.org.slug();
 
     await sendWrite(
+      "deploy_site",
       () =>
         // No body. The published operation declares none, and a tool that invented
         // one — a branch, a commit — would be sending a field Forge does not read
@@ -236,11 +239,12 @@ const resetDeploymentStateTool: ToolDefinition = {
     // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
     // later one — can be written without it. Nothing below runs unless the write is
     // in scope.
-    const serverId = requirePathSegment(args["server_id"], "server_id");
-    const siteId = requirePathSegment(args["site_id"], "site_id");
+    const serverId = pathArgument(args, "server_id");
+    const siteId = pathArgument(args, "site_id");
     const org = await ctx.org.slug();
 
     await sendWrite(
+      "reset_deployment_state",
       () =>
         // DELETE, no body, against `…/deployments/status`. The published operation's
         // `summary` calls this "Update deployment state" and is simply wrong; its
@@ -303,12 +307,23 @@ const registered: ToolDefinition[] = [
  * this repository. A tool that silently escapes the site allowlist must not be
  * registrable, and "must not" here means cannot. See `scopeVocabularyFault`.
  *
+ * It also hands the gated handler a CAPABILITY, which is the half of this that a
+ * read-only annotation used to escape. `withinWriteGate` runs the inner handler
+ * inside an `AsyncLocalStorage` that `sendWrite` requires, so the gate is enforced at
+ * the point of writing as well as at registration: a definition that annotates itself
+ * `readOnlyHint: true` is still returned untouched — but its handler now cannot
+ * complete a write, because it never received the capability. The capability is
+ * issued in THIS tool's name and `sendWrite` compares it, so it is not delegable
+ * either: a gated handler that calls another definition's handler does not lend it a
+ * write, and the write it would have performed is refused rather than scoped by the
+ * wrong tool's arguments. See the block above `withinWriteGate` in `./common.ts`.
+ *
  * Exported so the suite can hand it a definition this repository does not contain
  * and watch it refuse; exporting it hands out no ungated anything, because all it
  * does is add the gate.
  */
 export function withWriteScope(definition: ToolDefinition): ToolDefinition {
-  if (definition.annotations.readOnlyHint === true) return definition;
+  if (definition.annotations.readOnlyHint === true) return frozen(definition);
 
   const { inputSchema, handler } = definition;
   const fault = scopeVocabularyFault(inputSchema);
@@ -318,14 +333,61 @@ export function withWriteScope(definition: ToolDefinition): ToolDefinition {
     );
   }
 
-  return {
+  return frozen({
     ...definition,
     handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
       const refused = writeScopeRefusal(inputSchema, args);
       if (refused) return refused;
-      return handler(args, ctx);
+      return withinWriteGate(definition.name, () => handler(args, ctx));
     },
-  };
+  });
 }
 
-export const tools: ToolDefinition[] = registered.map(withWriteScope);
+/**
+ * Freeze the two objects a gated decision is read back out of, and the definition
+ * holding them.
+ *
+ * The gate decides which allowlists apply to a tool ONCE, when this module loads,
+ * from `scopeVocabularyFault(inputSchema)` — while `writeScopeRefusal` re-reads
+ * `"site_id" in inputSchema` on every call. Those two reads are of the same object at
+ * different times, so anything that edits it in between disarms the site allowlist
+ * for a tool that was registered with it: `delete tools[7].inputSchema.site_id` was
+ * enough to turn a refused out-of-allowlist write into a sent one. `annotations` has
+ * the same shape of problem one layer out — it is what a host reads to decide whether
+ * to demand confirmation, and what this module reads to decide what to gate.
+ *
+ * AS AN ATTACK THIS IS UNINTERESTING: code running in this process can call
+ * `ctx.client.request` directly and meet no gate at all. As an accident it is
+ * plausible, which is why it is closed — `tools` is this module's only data export,
+ * and a host-filter or a schema-normalising layer written later would do exactly this
+ * with nothing re-checking afterwards.
+ *
+ * The freeze is SHALLOW, which is the depth the problem has: both reads above are of
+ * a key's presence on these objects, and `Object.freeze` is what makes adding,
+ * removing or replacing a key throw in a module (ESM is always strict). What is
+ * deliberately not frozen is everything BELOW them — the `ZodType` values, their
+ * internal defs, the handler closure. Freezing those would reach into another
+ * library's objects to no end: nothing here reads them, and a zod schema mutated
+ * internally cannot change which allowlist applies, because that is decided by the
+ * key's presence and not by what the key holds.
+ *
+ * @param definition The definition to seal, gated or read-only.
+ * @returns The same object, frozen.
+ */
+function frozen(definition: ToolDefinition): ToolDefinition {
+  Object.freeze(definition.inputSchema);
+  Object.freeze(definition.annotations);
+  return Object.freeze(definition);
+}
+
+/**
+ * Every tool this server registers, gated, sealed, and in the order above.
+ *
+ * `readonly` and frozen: the array is the module's only data export, so the same
+ * accident `frozen` closes on one definition — a later layer rewriting what it was
+ * handed — is closed on the list as well. Replacing an entry, pushing a tool onto the
+ * end or splicing one out all throw rather than change what this server will do.
+ */
+export const tools: readonly ToolDefinition[] = Object.freeze(
+  registered.map(withWriteScope),
+);

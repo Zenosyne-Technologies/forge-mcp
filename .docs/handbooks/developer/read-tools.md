@@ -3,7 +3,7 @@ doc: The read-tool contract
 type: handbook
 status: active
 summary: The whitelist projection and its shared visible-text allowlist, cursor pagination, total-output budget and malformed-response guards shared by every read tool — how ServerView/SiteView/DeploymentView differ from Forge's own attribute shapes, how get_server_status derives a strict subset of ServerView, why get_site drops the JSON:API compound document's `included` side-load entirely, and why get_deployment_script alone keeps line breaks and reports when its result is not byte-for-byte what Forge sent.
-keywords: [tools, projection, whitelist, pagination, cursor, budget, annotations, readOnlyHint, ServerView, SiteView, ServerStatusView, DeploymentView, DeploymentScriptView, list_servers, get_server, get_server_status, list_sites, get_site, get_deployments, get_deployment_script, included, compound document, scriptText, altered]
+keywords: [tools, projection, whitelist, pagination, cursor, budget, annotations, readOnlyHint, ServerView, SiteView, ServerStatusView, DeploymentView, DeploymentScriptView, list_servers, get_server, get_server_status, list_sites, get_site, get_deployments, get_deployment_script, included, compound document, scriptText, altered, requirePathSegment, own property, prototype pollution]
 level: code
 audience: developer
 module: read tools
@@ -18,6 +18,7 @@ related:
   - "[[organization-resolution]]"
   - "[[error-rendering]]"
   - "[[upstream-text]]"
+  - "[[write-path]]"
 created: 2026-09-03
 updated: 2026-09-22
 ---
@@ -31,6 +32,10 @@ updated: 2026-09-22
 ## Annotations: a machine-readable read/write split
 
 All seven tools carry `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true` (`ToolDefinition.annotations`, `src/tools/index.ts`). This is not decoration — a client deciding whether to auto-approve a call, or whether a retry is safe, reads these fields rather than a hand-maintained list of tool names, which is exactly the kind of list that drifts the day a thirteenth tool is added.
+
+## Reading a caller's arguments: a plain lookup, deliberately
+
+Every read tool takes its ids straight off the caller's arguments with `requirePathSegment(args["server_id"], "server_id")` and the like (`src/tools/servers.ts`, `src/tools/sites.ts`) — an ordinary property lookup, not the own-property-only `pathArgument` the write path uses for the same shape of read. That is a difference to leave alone, not one to fix: on an argument a caller omitted, a plain lookup can answer whatever the prototype chain supplies, and on this side of the registry the worst that buys is a wrong *read* — a listing for a server nobody asked for, still bounded and projected exactly like any other tool's output. See [[write-path]] for why the same shape of read is read the other way on the write side, and why closing that gap here would be closing it in the wrong direction.
 
 ## Projection is a whitelist, not a filter
 
@@ -115,4 +120,5 @@ A read tool that quietly returns something other than what it was asked for is w
 - [[organization-resolution]] — every handler calls `ctx.org.slug()` before building a request path; an unsettled resolution failure propagates as a `ForgeError` through the same rendering as any other tool failure.
 - [[error-rendering]] — a thrown `ForgeError` from `requirePathSegment`, `readPageArgs`, `requireList` or `requireResource` reaches `src/index.ts`'s `catch` block and is rendered exactly like an upstream HTTP failure.
 - [[upstream-text]] — the shared allowlist rule behind `text`/`url`/`textList` and behind `scriptText`'s `neutraliseUpstreamScript`, and what each variant costs.
+- [[write-path]] — the same argument, read the other way: `pathArgument`'s own-property-only read, why the write side cannot afford this page's plain lookup, and the direction to unify the two in if that is ever attempted.
 - `src/tools/index.ts`'s `tools` array is registration order, and registration order is the order a model sees in `tools/list`: `list_servers`, `get_server`, `get_server_status`, `list_sites`, `get_site`, `get_deployments`, `get_deployment_script` — servers before that server's health, then sites before one site by its own id, then a site's deployment history before the script that will run its next one.
