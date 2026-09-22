@@ -92,7 +92,13 @@ describe("tools/list over the protocol", () => {
   ];
 
   /** The writes, in the order the registry lists them, after the reads. */
-  const WRITE_TOOLS = ["deploy_site", "reset_deployment_state", "reboot_server"];
+  const WRITE_TOOLS = [
+    "deploy_site",
+    "reset_deployment_state",
+    "update_deployment_script",
+    "set_push_to_deploy",
+    "reboot_server",
+  ];
 
   it("advertises every read tool with readOnlyHint: true", async () => {
     const client = await connectedClient(fakeFetch({ body: {} }));
@@ -113,7 +119,7 @@ describe("tools/list over the protocol", () => {
    * The annotations are the machine-readable half of "this one mutates production",
    * and a client reads them off the wire rather than out of `src/tools/index.ts`.
    * A zod shape the SDK cannot convert or an annotation it drops would leave a model
-   * unable to tell `deploy_site` from `get_deployments` — so the three writes are
+   * unable to tell `deploy_site` from `get_deployments` — so every write is
    * asserted here, through the protocol, as the reads above always have been.
    */
   it("advertises every write tool as destructive and not read-only", async () => {

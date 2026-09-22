@@ -25,7 +25,7 @@ The four the documentation agent writes, so nobody has to guess: an **architectu
 
 | item | what it covers | status | updated |
 |---|---|---|---|
-| [plans/](plans/index.md) | Decided work not yet finished — milestone and implementation plans, and the decisions inside them. | active | 2026-09-07 |
+| [plans/](plans/index.md) | Decided work not yet finished — milestone and implementation plans, and the decisions inside them. | active | 2026-09-22 |
 | [researches/](researches/index.md) | What an investigation established — plan-validation and solution-research findings, with their evidence. | active | 2026-09-02 |
 | [refactor/](refactor/index.md) | Known technical debt and the shape of the cleanup it calls for. | active | 2026-09-02 |
 | [future/](future/index.md) | Ideas deliberately deferred — not scheduled, not forgotten. | active | 2026-09-02 |

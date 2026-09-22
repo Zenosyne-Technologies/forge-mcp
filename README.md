@@ -43,9 +43,10 @@ output.
 
 ### Writes are off by default
 
-**A fresh install cannot deploy, reboot or reset anything.** The three write tools registered today
-(`deploy_site`, `reset_deployment_state`, `reboot_server` — see [Tools](#tools)) are visible, and
-every one of them refuses until an operator sets `FORGE_WRITES_ENABLED=1` and restarts the server:
+**A fresh install cannot deploy, reboot, reset anything or rewrite a deployment script.** The five
+write tools (`deploy_site`, `reset_deployment_state`, `update_deployment_script`,
+`set_push_to_deploy`, `reboot_server` — see [Tools](#tools)) are visible, and every one of them
+refuses until an operator sets `FORGE_WRITES_ENABLED=1` and restarts the server:
 
 ```bash
 FORGE_WRITES_ENABLED=1                 # exactly "1" — not true, yes, on, or a typo
@@ -101,25 +102,19 @@ Seven read tools:
 | `get_deployments` | Deployment history for a site |
 | `get_deployment_script` | The current deployment script for a site |
 
-Three write tools are registered today, and **change production infrastructure**:
+Five write tools, which **change production infrastructure**:
 
 | Tool | What it does |
 |---|---|
 | `deploy_site` | Trigger a deployment |
 | `reset_deployment_state` | Clear a stuck deployment state |
-| `reboot_server` | Reboot a server |
-
-Two more are planned, to bring the total to five, and are **not registered yet** — calling them is
-not possible today:
-
-| Tool (planned) | What it does |
-|---|---|
 | `update_deployment_script` | Replace a site's deployment script |
 | `set_push_to_deploy` | Enable or disable push-to-deploy |
+| `reboot_server` | Reboot a server |
 
 Every registered tool declares MCP annotations (`readOnlyHint`, `destructiveHint`), so a client can
-require confirmation for the write tools without maintaining its own list; the two planned tools are
-expected to carry the same write annotations when they land. This matters more than it may appear:
+require confirmation for the write tools without maintaining its own list. This matters more than it
+may appear:
 these tools address infrastructure by numeric id, and nothing distinguishes a staging server from a
 production one except the number. That is also why the write tools are off until an operator names
 the numbers — see [Writes are off by default](#writes-are-off-by-default).

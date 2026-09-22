@@ -1,10 +1,16 @@
 import { z, type ZodRawShape } from "zod";
 import type { ForgeClient } from "../client.js";
 import type { OrganizationResolver } from "../org.js";
+import { ForgeError } from "../errors.js";
 import {
   acceptedForProcessing,
+  appliedSynchronously,
+  argumentValue,
+  MAX_SENT_SCRIPT_BYTES,
   pathArgument,
   scopeVocabularyFault,
+  scriptByteLength,
+  sendableScriptContent,
   sendWrite,
   withinWriteGate,
   writeScopeRefusal,
@@ -63,14 +69,18 @@ export interface ToolDefinition<S extends ZodRawShape = ZodRawShape> {
  *
  * The reads come first and the writes after them, which is the same walk one step
  * further: a caller finds the ids by reading, and only then has something to write
- * to. Within the writes, the two deployment ones sit next to each other because the
- * same read — get_deployments with a page size of one — both precedes a reset and
- * resolves either of them, and the reboot sits last because it is the coarsest thing
- * on this list: it takes down every site on the box, not one site's deployment.
+ * to. Within the writes, the two that ACT on a deployment come first and sit next to
+ * each other, because the same read — get_deployments with a page size of one — both
+ * precedes a reset and resolves either of them. The two that CONFIGURE the next
+ * deployment follow: update_deployment_script decides what a deploy runs, and
+ * set_push_to_deploy decides what starts one, so they are read back by different
+ * tools (get_deployment_script and get_site) than the two above them. The reboot sits
+ * last because it is the coarsest thing on this list: it takes down every site on the
+ * box, not one site's deployment.
  */
 /* ----------------------------------------------------------- the write surface
  *
- * The three tools that change production infrastructure are DEFINED HERE, in the
+ * The five tools that change production infrastructure are DEFINED HERE, in the
  * module that gates them, and none of them is exported.
  *
  * They lived in `./servers.ts` and `./sites.ts` next to the read tools of the same
@@ -264,6 +274,322 @@ const resetDeploymentStateTool: ToolDefinition = {
   },
 };
 
+/**
+ * How a caller finds out what the site's deployment script now says.
+ *
+ * `get_deployment_script`, the read this write's own description sends a caller to
+ * BEFORE writing: the same tool answers "what is there now" both times, which is why
+ * one constant serves as the read-before-write direction and the read-back.
+ */
+const CONFIRM_SCRIPT =
+  "get_deployment_script for this server_id and site_id — it returns the script that will run on the next deploy";
+
+/** The three states `auto_source` can be in, as `wrote` reports them. */
+const AUTO_SOURCE_STATES = {
+  omitted: "omitted — no auto_source field was sent",
+  null: "null — sent explicitly as null",
+  true: "true — sent explicitly",
+  false: "false — sent explicitly",
+} as const;
+
+/** The request body for a script write, beside the description of what it sent. */
+interface ScriptWrite {
+  body: { content: string; auto_source?: boolean | null };
+  wrote: Record<string, string | number | boolean>;
+}
+
+/**
+ * Builds the one request body in this server that carries a caller's own values, and
+ * describes exactly what it put there.
+ *
+ * Every field is read through `argumentValue`, so an `auto_source` or a `content`
+ * planted on `Object.prototype` cannot add a field to a production write that no
+ * caller supplied — the same own-property rule `pathArgument` applies to the ids.
+ *
+ * TWO CALLER VALUES REACH THE WIRE HERE AND NO OTHERS. `content` is a string, bounded
+ * in bytes and otherwise untouched (`sendableScriptContent`), and `auto_source` is a
+ * boolean or a literal null, rejected if it is anything else — so no caller-chosen
+ * KEY and no caller-chosen SHAPE can enter the body, only those two values under
+ * those two names. Nothing is spread, merged or copied from `args`.
+ *
+ * `auto_source` KEEPS THREE STATES, which is the whole reason this reads presence
+ * rather than truthiness. Omitted means the key is absent from the body; an explicit
+ * `null` means the key is present and null. Collapsing the first into the second
+ * would send a field the caller never wrote, and what Forge does with an explicit
+ * null is not something this server can infer: the operation's description is empty
+ * apart from its processing mode, so the schema is all the API says.
+ *
+ * @param args the arguments as the model sent them
+ * @returns the body to send, and the record of what it carries
+ * @throws ForgeError before any request exists — so nothing is sent — when `content`
+ *   is absent, not a string or over the byte bound, or when `auto_source` was
+ *   supplied as something other than a boolean or null
+ */
+function scriptWrite(args: Record<string, unknown>): ScriptWrite {
+  // Byte-exact: this is the same string the caller sent, and it is placed in the
+  // body below without passing through anything else.
+  const content = sendableScriptContent(argumentValue(args, "content"));
+  const autoSource = argumentValue(args, "auto_source");
+
+  if (
+    autoSource !== undefined &&
+    autoSource !== null &&
+    typeof autoSource !== "boolean"
+  ) {
+    throw new ForgeError(
+      "auto_source is neither a boolean nor null. It says whether Forge loads the site's .env before running the script, so it is true, false, or an explicit null — the string \"true\" is not true here. Nothing was sent to Forge and the deployment script is unchanged. Omit the argument entirely to send no auto_source field at all.",
+    );
+  }
+
+  // Bytes and lines, and no third measurement. `content_bytes` is the number the
+  // bound is expressed in and the number a refusal would have quoted, and it is exact
+  // for any text; `content_lines` says what shape the script is. A `content_characters`
+  // sat here and was `String.length` — UTF-16 code units, which is 7 for "echo 👍" and
+  // more still for a joined emoji sequence. Descriptive, never a control, and beside
+  // an exact byte count it answered no question a caller has, so it is gone rather
+  // than renamed to the thing it actually measured.
+  const wrote: Record<string, string | number | boolean> = {
+    content_bytes: scriptByteLength(content),
+    content_lines: content.split("\n").length,
+    // A constant, because there is no branch above that could make it false: the
+    // string in the body is the string the caller supplied. It is stated in the
+    // result because a caller who has read a truncation note on get_deployment_script
+    // has every reason to ask whether the write did the same thing.
+    content_sent_verbatim: true,
+    auto_source:
+      autoSource === undefined
+        ? AUTO_SOURCE_STATES.omitted
+        : autoSource === null
+          ? AUTO_SOURCE_STATES.null
+          : autoSource
+            ? AUTO_SOURCE_STATES.true
+            : AUTO_SOURCE_STATES.false,
+  };
+
+  // The key is added only when the caller supplied the argument. `undefined` under a
+  // present key would serialise to nothing here, but it would also be one edit away
+  // from a `null` nobody asked for, so the absent state is an absent key.
+  return autoSource === undefined
+    ? { body: { content }, wrote }
+    : { body: { content, auto_source: autoSource }, wrote };
+}
+
+/**
+ * Deliberately NOT a tour of `set_push_to_deploy`.
+ *
+ * It is true that push-to-deploy may already be on, and that a script written now can
+ * then run on the next push with no `deploy_site` call — and it was considered for
+ * this description. It is not here, for three reasons.
+ *
+ * Nothing below is falsified by it. This description says the next deployment runs
+ * what you send; it never said the caller decides when that deployment happens, and
+ * it never promised a `deploy_site` call stands between the write and the run. So the
+ * omission leaves no wrong sentence to correct, only a further fact.
+ *
+ * The fact's home is the tool that installs the trigger, where it is stated — the
+ * authority moves at `set_push_to_deploy`, not here, and a composition described from
+ * both ends is a composition that drifts at one of them.
+ *
+ * And this description is already full. Its one unenforceable instruction is "read
+ * `get_deployment_script` FIRST", which is what stops a replacement clobbering a
+ * script nobody read; a second read-first direction pointing at `get_site` would
+ * compete with it for a caller's attention rather than add to it. There is also no
+ * room: at 485 of the 500 characters the suite allows, it would not fit without
+ * cutting the byte-exactness, the cap, the refusal-not-truncation rule or the
+ * synchronous-not-accepted rule, each of which prevents a specific wrong report.
+ */
+const updateDeploymentScriptTool: ToolDefinition = {
+  name: "update_deployment_script",
+  title: "Update deployment script",
+  description: `Replaces the shell script Forge runs when this site deploys. This CHANGES PRODUCTION INFRASTRUCTURE: the next deployment runs what you send, and the script it replaces is gone. Read get_deployment_script FIRST and edit what it returns — this replaces the whole script, it never appends, and nothing here checks that you read it. content is sent byte-for-byte, capped at ${MAX_SENT_SCRIPT_BYTES} bytes; a longer script is refused, never truncated. Forge applies this write synchronously: done, not queued.`,
+  inputSchema: {
+    server_id: z
+      .string()
+      .describe("Forge server id, exactly as returned by list_servers."),
+    site_id: z
+      .string()
+      .describe("Forge site id, exactly as returned by list_sites."),
+    content: z
+      .string()
+      .describe(
+        `The ENTIRE deployment script, as shell text. It REPLACES the current script rather than adding to it, and is sent byte-for-byte: no trimming, no re-indenting, no normalisation. At most ${MAX_SENT_SCRIPT_BYTES} bytes of UTF-8 — a longer one is refused and nothing is sent, because a truncated deployment script still runs. Get the current one from get_deployment_script and send back the whole of what should run.`,
+      ),
+    auto_source: z
+      .boolean()
+      .nullable()
+      .optional()
+      .describe(
+        "Whether Forge loads the site's .env before running the script. Omit it to send no auto_source field at all; pass null to send an explicit null. Omitting it and sending null are different requests, and this tool does not turn one into the other.",
+      ),
+  },
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    // Not idempotent, for `reset_deployment_state`'s reason rather than for
+    // `deploy_site`'s: sending the same script twice does leave the same script in
+    // place, but between the two calls somebody may have changed it legitimately,
+    // and the second call silently reverts their change. A repeat is only a no-op if
+    // nothing else touched the site, which is exactly what this cannot know.
+    idempotentHint: false,
+  },
+  handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+    // The operator's write scope is NOT checked here. It is applied by the registry
+    // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
+    // later one — can be written without it. Nothing below runs unless the write is
+    // in scope.
+    const serverId = pathArgument(args, "server_id");
+    const siteId = pathArgument(args, "site_id");
+    // Before the organization lookup, so a refused body costs no request at all —
+    // and so an over-long script is refused rather than shortened.
+    const { body, wrote } = scriptWrite(args);
+    const org = await ctx.org.slug();
+
+    await sendWrite(
+      "update_deployment_script",
+      () =>
+        ctx.client.request<unknown>(
+          "PUT",
+          `/orgs/${org}/servers/${serverId}/sites/${siteId}/deployments/script`,
+          body,
+        ),
+      CONFIRM_SCRIPT,
+    );
+
+    // Published `sync`: the one write on this server that is an outcome rather than
+    // an acceptance. That is a property of the endpoint, not of the exchange above —
+    // nothing here saw a status, and `APPLIED_SYNCHRONOUSLY_LABEL` says so rather
+    // than naming one. `wrote` describes the request; nothing is read out of the
+    // response.
+    return appliedSynchronously(
+      { server_id: serverId, site_id: siteId },
+      wrote,
+      CONFIRM_SCRIPT,
+    );
+  },
+};
+
+/**
+ * How a caller finds out whether push-to-deploy is now on, and what to expect.
+ *
+ * One sentence per direction rather than one for both, because the acceptance itself
+ * cannot say which was asked for: `AcceptedWriteResult` carries the addressed ids and
+ * fixed text, and the direction travels in the HTTP method alone. `confirm_with` is
+ * where an instruction to the reader belongs, so it is where the requested end state
+ * is named — "check it now reads true" is a different check from "check it now reads
+ * false", and a model that re-reads the site needs to know which one it is making.
+ */
+const CONFIRM_PUSH_TO_DEPLOY = {
+  on: "get_site for this site_id — its quick_deploy field is the answer, and it reads true once Forge has turned push-to-deploy on",
+  off: "get_site for this site_id — its quick_deploy field is the answer, and it reads false once Forge has turned push-to-deploy off",
+} as const;
+
+/**
+ * The end state the caller asked for, as a literal boolean and nothing else.
+ *
+ * Read through `argumentValue`, and compared by TYPE rather than for truthiness. This
+ * one argument decides between a POST and a DELETE, so every non-boolean value a
+ * truthiness test would accept is a direction nobody chose: the string `"false"` is
+ * truthy and would ENABLE push-to-deploy on a call that plainly asked to disable it,
+ * `0` would disable it, and an `Object.prototype.enabled` would pick the direction for
+ * a caller who named none. There is no default for the same reason — a tool that
+ * guesses which way to go when it was not told is a toggle wearing an argument's name.
+ *
+ * @param args the arguments as the model sent them
+ * @returns the end state, `true` to enable and `false` to disable
+ * @throws ForgeError when the caller supplied no boolean, before anything is sent
+ */
+function pushToDeployEndState(args: Record<string, unknown>): boolean {
+  const enabled = argumentValue(args, "enabled");
+  if (typeof enabled !== "boolean") {
+    throw new ForgeError(
+      'enabled is missing or is not a boolean. It states the end state you want — true turns push-to-deploy on, false turns it off — and it is the only thing that decides between them, so it must be a literal true or false: the string "false" is not false here, and there is no default direction to fall back on. Nothing was sent to Forge and this site\'s push-to-deploy setting is unchanged. Read get_site first if you need to know what it is set to now.',
+    );
+  }
+  return enabled;
+}
+
+/**
+ * The one write on this server that hands the next deployment to somebody else.
+ *
+ * The other four are bounded acts: a deploy runs, a reboot completes, a state clears,
+ * a script is replaced, and each one's effect ends when the act ends. This one
+ * installs a STANDING TRIGGER. Turning push-to-deploy on moves the ability to run
+ * this site's deployment script from whoever holds the Forge token to whoever can
+ * push to the deployed branch — no human step in between, and no expiry. So the
+ * description leads with what that does to AUTHORITY rather than with the mechanism:
+ * "Forge deploys on every push" is true and is the smaller half of it.
+ *
+ * `FORGE_WRITABLE_SITE_IDS` constrains which site may receive this setting. It
+ * constrains nothing that happens afterwards, because afterwards there is no call
+ * through this server to constrain.
+ *
+ * The composition with `update_deployment_script` follows from that and is stated
+ * here, once, on the tool that installs the trigger: that tool writes what a deploy
+ * runs, this one decides what starts one. Its own description is not a tour of this
+ * one — see the block above it for why.
+ */
+const setPushToDeployTool: ToolDefinition = {
+  name: "set_push_to_deploy",
+  title: "Set push-to-deploy",
+  description:
+    "Turns push-to-deploy on or off for one Forge site. This CHANGES PRODUCTION INFRASTRUCTURE. Turning it on DELEGATES DEPLOYMENT: anyone who can push to the deployed branch can run this site's deployment script, with no further approval and no expiry. Turning it off withdraws that. enabled is the end state — true turns it on, false turns it off — and there is no toggle. Both directions are asynchronous: a call means ACCEPTED, not that it took effect. Read get_site and check quick_deploy.",
+  inputSchema: {
+    server_id: z
+      .string()
+      .describe("Forge server id, exactly as returned by list_servers."),
+    site_id: z
+      .string()
+      .describe("Forge site id, exactly as returned by list_sites."),
+    enabled: z
+      .boolean()
+      .describe(
+        "The end state, not a change: true turns push-to-deploy on, false turns it off. Required, and it must be a literal true or false — this tool never toggles and never guesses a direction.",
+      ),
+  },
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    // Asking for the same end state twice does not leave the site in a different
+    // state than asking once — but between the two calls somebody may have set it
+    // the other way deliberately, and the second call silently undoes that. Same
+    // reasoning as `reset_deployment_state`: a repeat is a no-op only if nothing
+    // else touched the site, which is precisely what this cannot know.
+    idempotentHint: false,
+  },
+  handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+    // The operator's write scope is NOT checked here. It is applied by the registry
+    // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
+    // later one — can be written without it. Nothing below runs unless the write is
+    // in scope.
+    const serverId = pathArgument(args, "server_id");
+    const siteId = pathArgument(args, "site_id");
+    const enabled = pushToDeployEndState(args);
+    const org = await ctx.org.slug();
+    const confirm_with = enabled
+      ? CONFIRM_PUSH_TO_DEPLOY.on
+      : CONFIRM_PUSH_TO_DEPLOY.off;
+
+    await sendWrite(
+      "set_push_to_deploy",
+      () =>
+        // The direction is carried by the METHOD and by nothing else. Both published
+        // operations declare no request body, so neither branch sends one — a
+        // `{ enabled }` body would be a field Forge does not read, on a path whose
+        // verb already said which way this goes.
+        ctx.client.request<unknown>(
+          enabled ? "POST" : "DELETE",
+          `/orgs/${org}/servers/${serverId}/sites/${siteId}/deployments/push-to-deploy`,
+        ),
+      confirm_with,
+    );
+
+    return acceptedForProcessing(
+      { server_id: serverId, site_id: siteId },
+      confirm_with,
+    );
+  },
+};
+
 const registered: ToolDefinition[] = [
   listServersTool,
   getServerTool,
@@ -274,6 +600,8 @@ const registered: ToolDefinition[] = [
   getDeploymentScriptTool,
   deploySiteTool,
   resetDeploymentStateTool,
+  updateDeploymentScriptTool,
+  setPushToDeployTool,
   rebootServerTool,
 ];
 

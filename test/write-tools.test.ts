@@ -29,7 +29,7 @@ import {
 } from "./support/fake-fetch.js";
 
 /**
- * The first three tools in this project that change anything.
+ * Every tool in this project that changes anything.
  *
  * Everything before them was read-only, and the suites for those tools assert what
  * came BACK. These assert what goes OUT — and they do it without anything going out
@@ -52,7 +52,17 @@ const ORG = "zenosyne-ltd";
 const API = "https://forge.laravel.com/api";
 
 /**
- * This file asserts what the three write tools DO, so it runs them with the
+ * The script `update_deployment_script` sends in this file.
+ *
+ * Short, ordinary and dull on purpose: it is compared whole in a `toEqual`, so it is
+ * printed verbatim into any failing diff — the text a contributor pastes into a
+ * tracker comment. The byte-exactness assertions, which need awkward content, live in
+ * `script-and-push-to-deploy.test.ts` where that is the subject.
+ */
+const SCRIPT = "cd /home/forge/example.com\ngit pull origin main\n";
+
+/**
+ * This file asserts what the write tools DO, so it runs them with the
  * operator's write scope opened — every assertion below is about the ENABLED path.
  *
  * `writeScopeRefusal` (#42) gates all three on `FORGE_WRITES_ENABLED`, unset meaning
@@ -128,8 +138,14 @@ async function failure(
  *
  * Written out rather than derived from the source, because the point of the table is
  * to disagree with the code when the code drifts. `statuses` is what each operation's
- * own spec lists — 422 belongs to `reboot_server` alone, which is the only one of the
- * three that sends a body for Forge to reject.
+ * own spec lists — 422 belongs to the two operations that send a body for Forge to
+ * reject, `reboot_server` and `update_deployment_script`, and to no others.
+ *
+ * `mode` is the published processing mode, and it is the one place the write surface
+ * is not uniform: every operation here answers 202 and is an ACCEPTANCE except
+ * `update_deployment_script`, which Forge applies synchronously and answers 200. The
+ * blocks below that assert acceptance select on this field rather than naming tools,
+ * and `script-and-push-to-deploy.test.ts` owns the 200's own result shape.
  */
 interface WriteCase {
   name: string;
@@ -143,6 +159,8 @@ interface WriteCase {
   /** The tool the description and the result must send the caller to. */
   readBack: string;
   statuses: number[];
+  /** Forge's own `Processing mode` for the operation this row describes. */
+  mode: "sync" | "async";
 }
 
 const WRITES: WriteCase[] = [
@@ -154,6 +172,7 @@ const WRITES: WriteCase[] = [
     addressed: { server_id: "1001", site_id: "5001" },
     readBack: "get_deployments",
     statuses: [403, 404],
+    mode: "async",
   },
   {
     name: "reset_deployment_state",
@@ -163,6 +182,34 @@ const WRITES: WriteCase[] = [
     addressed: { server_id: "1001", site_id: "5001" },
     readBack: "get_deployments",
     statuses: [403, 404],
+    mode: "async",
+  },
+  {
+    name: "update_deployment_script",
+    method: "PUT",
+    url: `${API}/orgs/${ORG}/servers/1001/sites/5001/deployments/script`,
+    // The caller's own script, byte for byte, and nothing else: `auto_source` is
+    // omitted here, so the body has one key. The three states it can be in are
+    // `script-and-push-to-deploy.test.ts`'s subject.
+    body: { content: SCRIPT },
+    args: { server_id: "1001", site_id: "5001", content: SCRIPT },
+    addressed: { server_id: "1001", site_id: "5001" },
+    readBack: "get_deployment_script",
+    statuses: [403, 404, 422],
+    mode: "sync",
+  },
+  {
+    name: "set_push_to_deploy",
+    method: "POST",
+    url: `${API}/orgs/${ORG}/servers/1001/sites/5001/deployments/push-to-deploy`,
+    // No body in either direction: the method carries the direction. The DELETE
+    // branch is a row of its own in `script-and-push-to-deploy.test.ts`, because a
+    // name may appear only once in a table the registry is compared against.
+    args: { server_id: "1001", site_id: "5001", enabled: true },
+    addressed: { server_id: "1001", site_id: "5001" },
+    readBack: "get_site",
+    statuses: [403, 404],
+    mode: "async",
   },
   {
     name: "reboot_server",
@@ -173,14 +220,31 @@ const WRITES: WriteCase[] = [
     addressed: { server_id: "1001" },
     readBack: "get_server_status",
     statuses: [403, 404, 422],
+    mode: "async",
   },
 ];
+
+/** Every row whose operation answers 202 — which is every row but one. */
+const ACCEPTING = WRITES.filter((write) => write.mode === "async");
 
 /** The call each row expects, in the shape the fake's ledger records it. */
 function expectedCall(write: WriteCase): RecordedCall {
   const call: RecordedCall = { url: write.url, method: write.method };
   if (write.body !== undefined) call.body = write.body;
   return call;
+}
+
+/**
+ * One row, by the name of the tool it describes.
+ *
+ * By name rather than by index: the table is in registry order, so a tool inserted
+ * ahead of another silently re-points every `WRITES[2]` in the file at a different
+ * tool. That is not hypothetical — `#13` inserted two rows before `reboot_server`.
+ */
+function row(name: string): WriteCase {
+  const found = WRITES.find((write) => write.name === name);
+  if (!found) throw new Error(`${name} has no row in WRITES`);
+  return found;
 }
 
 /**
@@ -221,9 +285,9 @@ const WHY_202 =
 const WHY_STATUS =
   "a write-path status mapping needs a response, and a refused attempt has none";
 
-describe("registration — the first three write tools", () => {
-  it("registers exactly these three as the non-read-only surface", () => {
-    // The complement of the read surface, asserted as a whole: a fourth mutating
+describe("registration — every write tool", () => {
+  it("registers exactly these as the non-read-only surface, in this order", () => {
+    // The complement of the read surface, asserted as a whole: a further mutating
     // tool arriving without its own coverage fails here rather than going quiet.
     expect(
       tools
@@ -260,7 +324,7 @@ describe("registration — the first three write tools", () => {
     },
   );
 
-  it.each(WRITES)(
+  it.each(ACCEPTING)(
     "$name names the read-back that resolves its acceptance",
     (write) => {
       const description = tool(write.name).description;
@@ -270,6 +334,20 @@ describe("registration — the first three write tools", () => {
       expect(description).toContain("ACCEPTED");
     },
   );
+
+  it("does not tell a caller update_deployment_script was merely accepted", () => {
+    // The one synchronous write, and the one description that must NOT carry the
+    // acceptance vocabulary: Forge applied it, so sending a model to re-read the
+    // script before reporting it would be advice to doubt a settled fact — and
+    // advice it may act on by writing again.
+    const description = tool("update_deployment_script").description;
+
+    expect(description).not.toContain("ACCEPTED");
+    expect(description).toContain("synchronously");
+    // It still names the read tool, because that is where a caller starts rather
+    // than where it ends up: see the read-before-write assertions below.
+    expect(description).toContain("get_deployment_script");
+  });
 
   it("sends a caller to the deployment listing with a page size of one", () => {
     // The narrower `…/deployments/status` endpoint returns a strict subset of a
@@ -362,7 +440,7 @@ describe("the request each write tool constructs, asserted by its attempt", () =
         run("reboot_server", { server_id: "1001", ...extra }, forge),
       );
 
-      expect(call).toEqual(expectedCall(WRITES[2] as WriteCase));
+      expect(call).toEqual(expectedCall(row("reboot_server")));
       // Neither the body nor the path picked anything up from the arguments.
       expect(JSON.stringify(call)).not.toContain("power");
     },
@@ -389,7 +467,7 @@ describe("the request each write tool constructs, asserted by its attempt", () =
 });
 
 describe("a 202 is an acceptance, never a completion", () => {
-  it.each(WRITES)("$name reports $name's 202 as accepted only", async (write) => {
+  it.each(ACCEPTING)("$name reports $name's 202 as accepted only", async (write) => {
     const forge = fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, WHY_202, {
       status: 202,
       body: HOSTILE_202,
@@ -411,7 +489,7 @@ describe("a 202 is an acceptance, never a completion", () => {
     expect(forge.calls).toEqual([expectedCall(write)]);
   });
 
-  it.each(WRITES)(
+  it.each(ACCEPTING)(
     "$name copies nothing out of the 202 body into the agent's context",
     async (write) => {
       const forge = fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, WHY_202, {
@@ -434,7 +512,7 @@ describe("a 202 is an acceptance, never a completion", () => {
     },
   );
 
-  it.each(WRITES)("$name returns these four keys and no others", async (write) => {
+  it.each(ACCEPTING)("$name returns these four keys and no others", async (write) => {
     const forge = fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, WHY_202, {
       status: 202,
       body: HOSTILE_202,
@@ -460,10 +538,123 @@ describe("a 202 is an acceptance, never a completion", () => {
       "did not report the work as done",
     );
     expect(ACCEPTED_NOT_DONE_LABEL).toContain(
-      "do not report this as deployed, rebooted, cleared, completed or successful",
+      "do not report this as deployed, rebooted, cleared, enabled, disabled, turned on, turned off, set, completed or successful",
     );
     expect(ACCEPTED_NOT_DONE_LABEL).toContain("confirm_with");
   });
+});
+
+/**
+ * Every `confirm_with` this server can emit, and the request that produces it.
+ *
+ * One row per write tool, plus the DELETE direction of `set_push_to_deploy`: the two
+ * directions carry different sentences, and the table above holds one row per tool
+ * name, so the second direction is named here and nowhere else.
+ *
+ * Derived from `WRITES` rather than written out again, so it inherits that table's
+ * completeness: the registration test above asserts `WRITES` is exactly the registry's
+ * non-read-only surface, so a write tool added later cannot reach the registry without
+ * a row, and cannot get a row without being checked below.
+ */
+const CONFIRM_CASES: {
+  label: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: number;
+  call: RecordedCall;
+}[] = [
+  ...WRITES.map((write) => ({
+    label: write.name,
+    name: write.name,
+    args: write.args,
+    status: write.mode === "sync" ? 200 : 202,
+    call: expectedCall(write),
+  })),
+  {
+    label: "set_push_to_deploy disabling",
+    name: "set_push_to_deploy",
+    args: { server_id: "1001", site_id: "5001", enabled: false },
+    status: 202,
+    call: { url: row("set_push_to_deploy").url, method: "DELETE" },
+  },
+];
+
+/**
+ * The call a `confirm_with` names, read back out of the sentence itself.
+ *
+ * Every `confirm_with` on this server is written to one shape:
+ *
+ *     <tool_name> for this <argument> [and <argument>] [with <argument> <value>] — <prose>
+ *
+ * The HEAD, up to the em dash, is the call: the first snake_case token is the tool,
+ * and every snake_case token after it is an argument that tool is being asked for.
+ * The TAIL is prose about the answer, which is where a RESULT field — `quick_deploy`,
+ * `started_at`, `status` — may be named; those are not arguments and are not read as
+ * any.
+ *
+ * Reading a fact out of prose is a poor substitute for a field carrying it, and it is
+ * done here because the alternative was to leave it unchecked. `confirm_with` is a
+ * sentence a model reads, one string per direction; a structured form would be a new
+ * shape for the write path to carry for the sake of its own test.
+ *
+ * The shape is REQUIRED of these strings, not inferred from them. A future
+ * `confirm_with` written some other way fails the two assertions below rather than
+ * having its prose silently read as a call.
+ */
+function callNamedIn(confirm_with: string): {
+  tool: string;
+  arguments: string[];
+} {
+  // The separator, so the prose after it is never scanned for arguments.
+  expect(confirm_with).toContain(" — ");
+  const head = confirm_with.split(" — ")[0] ?? "";
+  const tokens = head.match(/[a-z][a-z0-9]*(?:_[a-z0-9]+)+/g) ?? [];
+  const [tool, ...args] = tokens;
+  expect(tool, `confirm_with names no tool: ${confirm_with}`).toBeDefined();
+  // The tool is named FIRST. A sentence that leads with prose would otherwise have
+  // its first incidental snake_case word read as the tool it sends a caller to.
+  expect(confirm_with.startsWith(`${tool as string} `)).toBe(true);
+  return { tool: tool as string, arguments: args };
+}
+
+describe("the read-back a write tool names is a call that tool can answer", () => {
+  it.each(CONFIRM_CASES)(
+    "$label names a registered read tool and only arguments that tool declares",
+    async (probe) => {
+      const forge = fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, WHY_202, {
+        status: probe.status,
+        body: {},
+      });
+
+      const result = (await run(probe.name, probe.args, forge)) as {
+        confirm_with: string;
+      };
+      // Asserted by hand, as every serving-fake test here is.
+      expect(forge.calls).toEqual([probe.call]);
+
+      const named = callNamedIn(result.confirm_with);
+      const target = tools.find((candidate) => candidate.name === named.tool);
+
+      // A read-back that names a tool nobody registered is an instruction a model
+      // cannot follow; one that names a WRITE tool is an instruction it should not.
+      expect(
+        target,
+        `${result.confirm_with} names no registered tool`,
+      ).toBeDefined();
+      expect(target?.annotations.readOnlyHint).toBe(true);
+
+      // And the arguments. `set_push_to_deploy` sent a caller to `get_site` "for this
+      // server_id and site_id" while `get_site` takes a site id alone — zod strips the
+      // extra key, so the call would have worked and the instruction would have stayed
+      // wrong forever. This is the assertion that would have caught it.
+      for (const argument of named.arguments) {
+        expect(
+          Object.keys(target?.inputSchema ?? {}),
+          `${named.tool} declares no ${argument}`,
+        ).toContain(argument);
+      }
+    },
+  );
 });
 
 describe("what a write tool does with a status Forge actually declares", () => {
@@ -523,7 +714,7 @@ describe("what a write tool does with a status Forge actually declares", () => {
     expect(quoted).toBeDefined();
     expect((quoted ?? "").length).toBeLessThanOrEqual(MAX_UPSTREAM_DETAIL);
     expect(error.message).toContain("…");
-    expect(forge.calls).toEqual([expectedCall(WRITES[2] as WriteCase)]);
+    expect(forge.calls).toEqual([expectedCall(row("reboot_server"))]);
   });
 
   it("renders a write-path failure as one JSON string with no structure of its own", async () => {
@@ -541,7 +732,7 @@ describe("what a write tool does with a status Forge actually declares", () => {
     expect(rendered.endsWith('"')).toBe(true);
     expect(rendered).not.toContain("\n");
     expect(JSON.parse(rendered)).toBe(error.message);
-    expect(forge.calls).toEqual([expectedCall(WRITES[2] as WriteCase)]);
+    expect(forge.calls).toEqual([expectedCall(row("reboot_server"))]);
   });
 });
 
@@ -576,10 +767,10 @@ describe("a write with no answer is unknown, not failed", () => {
       body: { message: "Insufficient scope." },
     });
 
-    const error = await failure("deploy_site", WRITES[0]?.args ?? {}, forge);
+    const error = await failure("deploy_site", row("deploy_site").args, forge);
 
     expect(error.status).toBe(403);
     expect(error.message).not.toContain("UNKNOWN");
-    expect(forge.calls).toEqual([expectedCall(WRITES[0] as WriteCase)]);
+    expect(forge.calls).toEqual([expectedCall(row("deploy_site"))]);
   });
 });

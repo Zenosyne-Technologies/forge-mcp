@@ -44,7 +44,7 @@ Changing any of them takes effect when the server is restarted. Nothing in a con
 
 ## Writes are off until you turn them on
 
-**A fresh install of forge-mcp will not deploy, reboot or reset anything.** The three write tools are registered and visible, and every one of them refuses until you set `FORGE_WRITES_ENABLED=1`.
+**A fresh install of forge-mcp will not deploy, reboot, reset, replace a deployment script or turn on push-to-deploy.** All five write tools are registered and visible, and every one of them refuses until you set `FORGE_WRITES_ENABLED=1`.
 
 That is a deliberate trade, and it has a cost you will meet on day one: the first `deploy_site` an agent tries will not deploy. It was chosen anyway, because the alternative is an install that can reboot production out of the box, and the default is what most installs keep. These tools address infrastructure **by numeric id**, and nothing distinguishes a staging server from a production one except the number — so until you say which numbers, the answer is none of them.
 
@@ -136,7 +136,7 @@ Every Forge API request is capped at 30 seconds. If Forge itself hangs, forge-mc
 Read that report for what it says, which is narrower than "the call failed": no answer came back within 30 seconds. The request may well have reached Forge and been carried out in full, with only the reply lost on the way back.
 
 - **Most of what this server exposes only reads** — listing servers, listing sites, fetching one server, and so on. A timeout on one of those costs nothing but a wasted round trip, so just ask again.
-- **A tool that can change something is different** — `deploy_site`, `reboot_server` and `reset_deployment_state` all do, once writes are enabled and in scope. A timeout on one of those is an *unknown* outcome, not a failed one. Do not repeat the call, and do not let an agent repeat it, on the assumption that nothing happened: check in the Forge dashboard, or with a read-only tool, whether the action actually took effect, and send it again only if it did not.
+- **A tool that can change something is different** — `deploy_site`, `reboot_server`, `reset_deployment_state`, `update_deployment_script` and `set_push_to_deploy` all do, once writes are enabled and in scope. A timeout on one of those is an *unknown* outcome, not a failed one, whether or not the underlying Forge endpoint is synchronous — a dropped reply does not tell you whether the request landed. Do not repeat the call, and do not let an agent repeat it, on the assumption that nothing happened: check in the Forge dashboard, or with a read-only tool, whether the action actually took effect, and send it again only if it did not.
 
 ## Gating tools in an MCP client
 
@@ -144,9 +144,7 @@ Every tool this server exposes carries annotations that describe its risk: `read
 
 An MCP client that gates tool calls — auto-approving safe ones, asking before a risky one, deciding whether a retry after a timeout is safe — can read these flags instead of keeping its own hand-maintained list of which forge-mcp tools are safe. If your client supports policy based on annotations, these seven currently qualify for the least-restrictive tier: calling one twice in a row is exactly as safe as calling it once, and nothing about your Forge account changes as a result.
 
-The three write tools — `deploy_site`, `reset_deployment_state` and `reboot_server` — carry `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`: not idempotent on purpose, because calling any of them twice repeats the action rather than confirming it. A client already gating on annotations needs no hand-kept list to require confirmation for these three; it picks them up the same way it picks up the read tools.
-
-Two more write tools are planned (`update_deployment_script`, `set_push_to_deploy`) but are not registered yet — they cannot be called today. When they land they are expected to carry the same `destructiveHint: true` treatment, and a client gating on annotations will pick that up automatically with no list to update.
+All five write tools — `deploy_site`, `reset_deployment_state`, `reboot_server`, `update_deployment_script` and `set_push_to_deploy` — carry `readOnlyHint: false`, `destructiveHint: true`, `idempotentHint: false`: not idempotent on purpose, because calling any of them twice repeats the action rather than confirming it. A client already gating on annotations needs no hand-kept list to require confirmation for these five; it picks them up the same way it picks up the read tools.
 
 ## See also
 

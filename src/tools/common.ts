@@ -250,6 +250,13 @@ export function requirePathSegment(raw: unknown, field: string): string {
  * nothing merges or spreads parsed input into an object. Both are closed anyway,
  * because the cost is one call and what they flip is "refuse" to "write".
  *
+ * Exported because an addressing argument is not the only one a write sends: the
+ * body `update_deployment_script` builds is read the same way, key by key, so a
+ * `content` or an `auto_source` planted on `Object.prototype` cannot put a field into
+ * a production write that no caller asked for. `pathArgument` pairs this with
+ * `requirePathSegment` for the ids; a body field has no such pairing, so it reads
+ * this directly.
+ *
  * THE WRITE PATH READS THIS WAY AND THE READ PATH DOES NOT, deliberately. What a
  * polluted prototype buys on a read is a wrong read — a listing of a server nobody
  * asked for, bounded and projected like any other — and what it buys here is a
@@ -260,7 +267,7 @@ export function requirePathSegment(raw: unknown, field: string): string {
  * @param field the argument's name
  * @returns the value the caller actually supplied, or `undefined`
  */
-function argumentValue(
+export function argumentValue(
   args: Record<string, unknown>,
   field: string,
 ): unknown {
@@ -1230,9 +1237,9 @@ export function writeScopeRefusal(
  * Four of Forge's five write endpoints declare `Processing mode: async` and answer
  * **202 Accepted**, which means the request was taken, not that the work is done: a
  * deployment may still be queued, a reboot may not have begun, a reset may not have
- * landed — and any of the three may fail minutes later, long after this call
- * returned. Nothing in this server can see that, and nothing in a write result is
- * evidence of it.
+ * landed, a push-to-deploy setting may not have been applied — and any of the four
+ * may fail minutes later, long after this call returned. Nothing in this server can
+ * see that, and nothing in a write result is evidence of it.
  *
  * That gap is the whole hazard. A tool result that reads as completion is one a model
  * reports as completion, and "deployed" said on the strength of a 202 is a false
@@ -1241,11 +1248,21 @@ export function writeScopeRefusal(
  * `RECORD_DATA_LABEL` and `UPSTREAM_LABEL`, and every write tool names the read-back
  * that actually answers the question in `confirm_with`.
  *
- * It is deliberately the same sentence for all three tools. What differs between them
+ * It is deliberately the same sentence for all four tools. What differs between them
  * is only which tool resolves it, and that already travels in its own field.
+ *
+ * The verb list is NOT a list of the five things this server writes; it is a list of
+ * the words a model reaches for when it reports one. It grows when a write tool
+ * arrives that invites a word not already on it — `set_push_to_deploy` brought
+ * "enabled", "disabled", "turned on", "turned off" and "set", none of which the
+ * original five covered, so a model reporting "push-to-deploy is now enabled" off a
+ * 202 broke the rule this sentence exists to state without contradicting a word of
+ * it. The categorical sentence before the list carries the load and the list is meant
+ * to be redundant with it; but an enumeration under "do not report this as" is read
+ * as a set, so leaving the set short is leaving the door open.
  */
 export const ACCEPTED_NOT_DONE_LABEL =
-  "Forge ACCEPTED this request for asynchronous processing; it did not report the work as done. It may still be queued, it may be running, and it may fail after this call returned. This server cannot tell which, and nothing in this result is evidence either way — so do not report this as deployed, rebooted, cleared, completed or successful. Read the resource back with the tool named in confirm_with, and report what THAT returns.";
+  "Forge ACCEPTED this request for asynchronous processing; it did not report the work as done. It may still be queued, it may be running, and it may fail after this call returned. This server cannot tell which, and nothing in this result is evidence either way — so do not report this as deployed, rebooted, cleared, enabled, disabled, turned on, turned off, set, completed or successful. Read the resource back with the tool named in confirm_with, and report what THAT returns.";
 
 /**
  * What a write tool returns once Forge has accepted the request.
@@ -1285,6 +1302,190 @@ export function acceptedForProcessing(
     addressed,
     confirm_with,
   };
+}
+
+/* ------------------------------------------ the one write that is not an acceptance
+ *
+ * `update_deployment_script` is the only operation in Forge's whole write surface
+ * whose published processing mode is `sync`, and the only one that answers 200 rather
+ * than 202 — see `.docs/researches/deployment-state-and-write-semantics.md`. Handing
+ * it `acceptedForProcessing` would be the mirror of the failure that label exists to
+ * prevent: there the hazard is a 202 read as completion, here it would be a completion
+ * reported as merely accepted, which sends a model to re-read a resource that is
+ * already settled and invites it to write again when the read has not caught up.
+ */
+
+/**
+ * What stands in front of the one write result that IS an outcome.
+ *
+ * It says four things a reader needs in this order: the write is done rather than
+ * queued, where that claim comes from, what the write destroyed, and that nothing
+ * below it came from Forge. The last of those is the same structural guarantee
+ * `AcceptedWriteResult` carries — `sendWrite` discards the response on every write
+ * path, so there is no field an upstream value could occupy — and it is stated
+ * because the counts in `wrote` would otherwise read like a report from the server
+ * rather than a measurement of what this call sent.
+ *
+ * THE SECOND OF THE FOUR IS WHY THIS SENTENCE NO LONGER NAMES A STATUS CODE. It used
+ * to open "Forge applied this write synchronously and answered 200", and nothing in
+ * this server had looked: `ForgeClient.request` treats every 2xx as success and
+ * returns the payload alone, `sendWrite` discards even that, so a 202 served on this
+ * PUT produced a result still claiming a 200. That is the unsafe direction of the
+ * structure `ACCEPTED_NOT_DONE_LABEL` has in the safe one — a number manufactured
+ * for the reader, in the one field whose whole job is to be trustworthy about what
+ * is known.
+ *
+ * The number is dropped rather than plumbed through, because no caller needs it: what
+ * a caller needs is "done, not queued", and that rests on the endpoint's published
+ * `sync` processing mode, not on this exchange. So the label says so, and says plainly
+ * that the status was not read — which is also the honest answer to the case the
+ * number was hiding. If Forge ever answers this call 202 the operation has BECOME
+ * asynchronous and "done rather than queued" is stale with it; nothing here can see
+ * that, so the label neither claims to nor pretends the question does not exist, and
+ * `confirm_with` — already the remedy for every other unknown on this path — is what
+ * settles it. Restore the number only by observing it, never by asserting it.
+ */
+export const APPLIED_SYNCHRONOUSLY_LABEL =
+  "Forge answered this write without an error, and this is the only write on this server whose Forge endpoint is published as synchronous — applied when answered rather than queued — so the change is DONE rather than queued. That comes from the endpoint's published contract and not from this exchange: this server does not read the status Forge returned, so it is not telling you one, and if Forge ever answers this call as accepted-for-processing instead, only the read-back below would show it. What it replaced is gone: the previous content was overwritten, this server did not keep a copy, and nothing here can undo it. Nothing in this result is copied from Forge's response; the fields in wrote describe what THIS CALL SENT, measured from the content the caller supplied. To see what the resource holds now, read it back with the tool named in confirm_with.";
+
+/**
+ * What a write tool returns once Forge has applied the request rather than queued it.
+ *
+ * The same four fields as `AcceptedWriteResult`, plus `wrote` — and `wrote` is
+ * deliberately a description of the request rather than any part of the response:
+ * counts and states computed here, from the values this server placed in the body.
+ * No upstream byte has a field to occupy, on this result any more than on the other.
+ */
+export interface AppliedWriteResult {
+  /** `APPLIED_SYNCHRONOUSLY_LABEL`, first so it is read ahead of what it governs. */
+  applied_notice: string;
+  /** The one value, and deliberately not "ok", "done" or a boolean. */
+  outcome: "applied";
+  /** The identifiers this call addressed, as they were validated into the path. */
+  addressed: Record<string, string>;
+  /** What this call sent, measured from the request body this server built. */
+  wrote: Record<string, string | number | boolean>;
+  /** The read-back that shows what the resource holds now. */
+  confirm_with: string;
+}
+
+/** Assembles an applied-write result. One function, as `acceptedForProcessing` is. */
+export function appliedSynchronously(
+  addressed: Record<string, string>,
+  wrote: Record<string, string | number | boolean>,
+  confirm_with: string,
+): AppliedWriteResult {
+  return {
+    applied_notice: APPLIED_SYNCHRONOUSLY_LABEL,
+    outcome: "applied",
+    addressed,
+    wrote,
+    confirm_with,
+  };
+}
+
+/* ------------------------------ the one write that carries a caller's own bytes */
+
+/**
+ * How much deployment script this server will SEND in one write.
+ *
+ * `update_deployment_script` is the first write here with a caller-supplied body:
+ * every other one sends nothing, or a module constant no argument can reach, so until
+ * now no caller value reached a request body at all. This bound is what replaces that
+ * property, and it is deliberately NOT `MAX_SCRIPT_CHARS`.
+ *
+ * The two answer different questions in different directions. `MAX_SCRIPT_CHARS`
+ * bounds how much of what FORGE returns may enter an agent's context — a
+ * context-window decision about text coming IN, taken against `MAX_RESULT_CHARS`.
+ * This bounds what a model may cause to be installed on a production server — a
+ * decision about text going OUT to be EXECUTED, which spends no context at all.
+ * Inheriting one from the other by analogy would refuse a legitimate 25,000-character
+ * deploy script for the read path's display budget, which is a reason that has nothing
+ * to do with writing.
+ *
+ * 64 KiB, measured in UTF-8 BYTES rather than characters, because what a request
+ * spends is bytes. Forge publishes no limit of its own on this field — the operation's
+ * `description` is empty apart from its processing mode and the schema says only
+ * `string` — so this is this server's bound and not a claim about Forge's, and it is
+ * stated in the tool description so that a caller meets it before it costs them a call.
+ *
+ * It is generous on purpose. A zero-downtime Laravel deploy with asset builds, a queue
+ * restart and comments runs to a few thousand bytes; this sits an order of magnitude
+ * above that. It exists to stop an accidental context-dump becoming a deployment
+ * script, and it is not a judgement about what shell is acceptable — see
+ * `sendableScriptContent`.
+ */
+export const MAX_SENT_SCRIPT_BYTES = 65_536;
+
+/** One encoder for the one measurement below; `TextEncoder` is stateless. */
+const SCRIPT_ENCODER = new TextEncoder();
+
+/**
+ * What a script costs on the wire, in UTF-8 bytes.
+ *
+ * Exported so that the number a result REPORTS is the number the bound below
+ * CHECKED, from one function rather than two measurements that could disagree — and
+ * they would disagree the moment one of them counted `content.length`, which is UTF-16
+ * code units: a script of emoji or CJK is half the characters and twice the bytes.
+ *
+ * @param content the script, as it will be sent
+ * @returns its length in UTF-8 bytes
+ */
+export function scriptByteLength(content: string): number {
+  return SCRIPT_ENCODER.encode(content).length;
+}
+
+/**
+ * The caller's script content, or a refusal — and never a shortened script.
+ *
+ * TWO RULES, and the second is the one with teeth.
+ *
+ * **It is sent byte-exact.** Nothing here neutralises, flattens, normalises, trims or
+ * re-encodes it, and the string returned is the very string passed in.
+ * `neutraliseUpstreamScript` and its siblings exist to protect a model's CONTEXT from
+ * text arriving from an account this server does not control; this text is going the
+ * other way — authored by the caller, bound for a shell. `#10` established that a read
+ * tool must not silently alter what it reads, after flattening horizontal whitespace
+ * corrupted heredocs, Python indentation and `awk -F'  '` while reporting
+ * `truncated: false`; the same rule in this direction is stronger, because there the
+ * cost was a misreading and here it is a mis-execution. If you are here to apply an
+ * input-side rule on the way out, read `#31` first: a third `denialPattern()` variant
+ * would not be caught by the drift guard, and this is not the change to introduce one
+ * in.
+ *
+ * Nor is the CONTENT inspected. A deployment script is shell, arbitrary shell is the
+ * feature, and a pattern check here would be theatre that breaks legitimate scripts
+ * while controlling nothing: what actually stands in front of this call is the write
+ * scope gate (off by default, narrowed by allowlist), the destructive annotation, and
+ * an operator who opted in.
+ *
+ * **Over the bound it is REFUSED, not truncated.** A partial READ can be labelled
+ * partial and still be useful; a partial WRITE is a script that RUNS. A script cut at
+ * byte 65,536 in the middle of a heredoc is not a shorter script, it is a different
+ * one, and a success result would give the caller no way to tell. There is
+ * deliberately no truncating branch in this function for a later reader to reach for.
+ *
+ * Both refusals happen before a request exists, so nothing is sent on either.
+ *
+ * @param raw the `content` argument as the model sent it, of any type
+ * @returns that same string, unchanged, to place in the request body
+ * @throws ForgeError when it is not a string, or is longer than the bound
+ */
+export function sendableScriptContent(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new ForgeError(
+      "content is missing or is not a string. It is the ENTIRE deployment script the site will run on its next deploy, sent exactly as supplied, so it has to be the whole script as one string — not a fragment to append, not an object, and not a list of lines. Nothing was sent to Forge and the deployment script is unchanged. Read the current script with get_deployment_script, edit what it returns, and send the whole of it back.",
+    );
+  }
+
+  const bytes = scriptByteLength(raw);
+  if (bytes > MAX_SENT_SCRIPT_BYTES) {
+    throw new ForgeError(
+      `content is too long to send: it is ${bytes} bytes of UTF-8 and this server sends at most ${MAX_SENT_SCRIPT_BYTES}. NOTHING was sent to Forge and the deployment script is unchanged. It was NOT truncated, and this tool will never truncate one: a deployment script cut short is not a shorter script, it is a different script that still runs on the server. Send the script again, in full, under the limit.`,
+    );
+  }
+
+  return raw;
 }
 
 /* ------------------------------------------- the capability the gate hands down
