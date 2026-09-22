@@ -38,11 +38,11 @@ Deploying a site, rebooting a server, clearing a stuck deployment, and turning a
 
 So do not treat "received" as "done," and do not ask again just because nothing seems to have changed yet:
 
-- After **deploying a site** or **clearing a stuck deployment**, check the site's deployment history — the newest entry's status is the real answer.
-- After **rebooting a server**, check that server again — once it answers as reachable, it is back.
+- After **deploying a site** or **clearing a stuck deployment**, check the site's deployment history — the newest entry's status is the real answer. There is also no separate link or shortcut that starts a deployment on its own: the private address Forge uses internally to trigger one is never handed back to you through this connection, so asking for the deploy action here is the only way to start one.
+- After **rebooting a server**, check that server again — once it answers as reachable, it is back. **Rebooting is the most disruptive of the five actions on this page.** It does not just restart the one thing you may have had in mind — every site, every background worker, every queue and every database on that server goes down while it restarts. It can only ask Forge for an ordinary restart; there is no faster, harder "power cycle" available through here, on purpose.
 - After **turning automatic deploys on or off**, check the site again — its automatic-deploy setting will show the new value once Forge has actually applied it.
 
-**Clearing a stuck deployment is not something to reach for on a hunch.** Look at the site's deployment history first, and only clear it when the newest entry has clearly been stuck — still queued, pending or deploying — for well past the several minutes a normal deployment takes. Nothing here can tell a genuinely stuck deployment from one that is simply still running.
+**Clearing a stuck deployment is not something to reach for on a hunch.** Look at the site's deployment history first, and only clear it when the newest entry has clearly been stuck — still queued, pending or deploying — for well past the ten minutes Forge allows a normal deployment to take. Nothing here can tell a genuinely stuck deployment from one that is simply still running.
 
 ## The one exception: replacing a deployment script happens right away
 
@@ -54,7 +54,7 @@ Replacing what a deployment runs is different from the other four: it is applied
 
 ## Turning on automatic deploys hands away control — read this before you turn it on
 
-This is the one action on this page that is not just a setting. Turning automatic deploys on for a site does not merely make Forge deploy more often — it **hands the ability to deploy that site to anyone who can push code to the branch it deploys from**, starting the moment you turn it on, with no approval step in between and no time limit on how long that lasts. It is not you granting one deployment; it is you granting standing permission, indefinitely, to a set of people this action does not name and cannot limit. Turning it back off takes that permission away again, but anything already pushed and deployed while it was on already happened.
+This is the one action on this page that is not just a setting. Turning automatic deploys on for a site does not merely make Forge deploy more often — it **hands the ability to deploy that site to anyone who can push code to the branch it deploys from**, from the moment Forge actually applies the change (which, like the other requests on this page, may not be the exact moment you asked for it — see the note above about "received" not meaning "done"), with no approval step in between and no time limit on how long that lasts. It is not you granting one deployment; it is you granting standing permission, indefinitely, to a set of people this action does not name and cannot limit. Turning it back off takes that permission away again, but anything already pushed and deployed while it was on already happened.
 
 Whichever servers and sites are allowed for these actions at all, decided by whoever runs this server, still applies to this one the same as the others — but that only decides which site can receive this setting. It has no say over what happens afterwards, once someone pushes to that branch.
 

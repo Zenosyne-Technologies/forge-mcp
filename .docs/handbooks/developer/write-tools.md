@@ -10,11 +10,13 @@ module: write tools
 sources:
   - src/tools/index.ts
   - src/tools/common.ts
+  - src/client.ts
 related:
   - "[[write-path]]"
   - "[[read-tools]]"
   - "[[configuration]]"
   - "[[error-rendering]]"
+  - "[[testing-strategy]]"
 created: 2026-09-22
 updated: 2026-09-22
 ---
@@ -26,6 +28,8 @@ updated: 2026-09-22
 `deploy_site`, `reboot_server`, `reset_deployment_state`, `update_deployment_script` and `set_push_to_deploy` (all five defined in `src/tools/index.ts`) are the write surface. [[write-path]] owns the rules that apply to all five — the operator-set write scope gate, why a write result structurally cannot carry an upstream byte, why a 202 is an acceptance rather than an outcome, `update_deployment_script`'s caller-supplied body, and `set_push_to_deploy`'s standing-trigger semantics — and this page links to it rather than repeating any of that. What follows is the reference: each tool's arguments, the request it sends, the result shape it returns, and when a caller reaches for it.
 
 All five carry `annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }`. None is idempotent, and each tool's own comment in `src/tools/index.ts` says why a second identical call is not a safe no-op for that tool specifically.
+
+`ForgeClient.request` (`src/client.ts`) applies one request timeout to every call a write tool makes, write or read alike, via `AbortSignal.timeout`. A write that never gets an HTTP answer back — the timeout firing, a dropped connection, a TLS failure — is not distinguishable from one Forge received and carried out in full; see [[write-path]] for why `sendWrite` reports that as the same unknown outcome as an ordinary 202, on all five tools including the synchronous `update_deployment_script`, rather than as a failure.
 
 ## The two result shapes
 
@@ -75,7 +79,7 @@ Clears a site's deployment state so it can deploy again. Reach for it only after
 | Result | `AppliedWriteResult` — the only one of the five |
 | `confirm_with` | `get_deployment_script` for the same `server_id`/`site_id` |
 
-The only synchronous write: Forge publishes this operation as `sync` and answers `200`, so the result reports `outcome: "applied"` rather than an acceptance. `content` replaces the whole script — it never appends — and is sent through `sendableScriptContent`, byte-exact with no neutralisation, trimming or re-indenting, bounded at `MAX_SENT_SCRIPT_BYTES` (65,536 UTF-8 bytes, this server's own number — Forge's operation description gives no length at all). Content over that bound is refused before any request is built; it is never truncated. `auto_source` is read for presence through `argumentValue`, not merely for its value, so it carries three wire-distinct states: omitted (no `auto_source` key sent), explicit `null` (the key is present and null), or an explicit `true`/`false`. `wrote` — the field this result carries in place of `accepted_notice`/`accepted_for_processing` — records `content_bytes`, `content_lines`, `content_sent_verbatim: true` (always `true`; there is no branch that could make it otherwise) and `auto_source` rendered as one of `AUTO_SOURCE_STATES`' four strings (`"omitted — no auto_source field was sent"`, `"null — sent explicitly as null"`, `"true — sent explicitly"`, `"false — sent explicitly"`). All four values in `wrote` are measured from the request body this call built; none is read from Forge's response. Reach for it to replace a site's deployment script — read `get_deployment_script` first, since this call does not check that anything was read before it overwrites.
+The only synchronous write: Forge publishes this operation as `sync` and answers `200`, so the result reports `outcome: "applied"` rather than an acceptance. `content` replaces the whole script — it never appends. See [[write-path]] for the rules that govern the `content` and `auto_source` arguments themselves — byte-exactness, the `MAX_SENT_SCRIPT_BYTES` bound and why an over-length script is refused rather than truncated, and `auto_source`'s three wire-distinct states — this page does not repeat them. What belongs here is what the *result* then carries: `wrote` is a fifth field this result adds beside `applied_notice`, `outcome`, `addressed` and `confirm_with` (it has no counterpart on `AcceptedWriteResult`), recording `content_bytes`, `content_lines`, `content_sent_verbatim: true` (always `true`; there is no branch that could make it otherwise) and `auto_source` rendered as one of `AUTO_SOURCE_STATES`' four strings (`"omitted — no auto_source field was sent"`, `"null — sent explicitly as null"`, `"true — sent explicitly"`, `"false — sent explicitly"`) — all four measured from the request body this call built, none read from Forge's response. Reach for it to replace a site's deployment script — read `get_deployment_script` first, since this call does not check that anything was read before it overwrites.
 
 ## `set_push_to_deploy`
 
