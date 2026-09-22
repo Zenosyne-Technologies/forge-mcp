@@ -10,6 +10,7 @@ module: deploying and server actions
 sources:
   - src/tools/index.ts
   - src/tools/common.ts
+  - src/tools/sites.ts
 related:
   - "[[servers-sites-and-deployments]]"
   - "[[configuration]]"
@@ -38,7 +39,7 @@ Deploying a site, rebooting a server, clearing a stuck deployment, and turning a
 
 So do not treat "received" as "done," and do not ask again just because nothing seems to have changed yet:
 
-- After **deploying a site** or **clearing a stuck deployment**, check the site's deployment history — the newest entry's status is the real answer. There is also no separate link or shortcut that starts a deployment on its own: the private address Forge uses internally to trigger one is never handed back to you through this connection, so asking for the deploy action here is the only way to start one.
+- After **deploying a site** or **clearing a stuck deployment**, check the site's deployment history — the newest entry's status is the real answer. Asking for this action is not the only way a deployment can start: Forge also hands out a secret address for exactly this purpose — CI systems and webhooks use it to trigger a deployment directly, and anyone else who gets hold of it can too — and turning automatic deploys on (see below) hands that same ability to anyone who can push to the deployed branch. Neither of those goes through here; this connection never hands that secret address back to you, so asking for this action is simply the one way to start a deployment *through this connection*.
 - After **rebooting a server**, check that server again — once it answers as reachable, it is back. **Rebooting is the most disruptive of the five actions on this page.** It does not just restart the one thing you may have had in mind — every site, every background worker, every queue and every database on that server goes down while it restarts. It can only ask Forge for an ordinary restart; there is no faster, harder "power cycle" available through here, on purpose.
 - After **turning automatic deploys on or off**, check the site again — its automatic-deploy setting will show the new value once Forge has actually applied it.
 

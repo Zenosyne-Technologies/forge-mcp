@@ -29,7 +29,7 @@ updated: 2026-09-22
 
 All five carry `annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false }`. None is idempotent, and each tool's own comment in `src/tools/index.ts` says why a second identical call is not a safe no-op for that tool specifically.
 
-`ForgeClient.request` (`src/client.ts`) applies one request timeout to every call a write tool makes, write or read alike, via `AbortSignal.timeout`. A write that never gets an HTTP answer back — the timeout firing, a dropped connection, a TLS failure — is not distinguishable from one Forge received and carried out in full; see [[write-path]] for why `sendWrite` reports that as the same unknown outcome as an ordinary 202, on all five tools including the synchronous `update_deployment_script`, rather than as a failure.
+`ForgeClient.request` (`src/client.ts`) applies one request timeout to every call a write tool makes, via `AbortSignal.timeout` — see [[write-path]] for what a write tool does with the outcome when that timeout fires.
 
 ## The two result shapes
 
