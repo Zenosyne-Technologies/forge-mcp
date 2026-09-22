@@ -559,7 +559,6 @@ describe("a 200 is an outcome, not an acceptance", () => {
 
     expect(result.wrote).toEqual({
       content_bytes: scriptByteLength(PLAIN_SCRIPT),
-      content_characters: PLAIN_SCRIPT.length,
       content_lines: PLAIN_SCRIPT.split("\n").length,
       content_sent_verbatim: true,
       auto_source: "false — sent explicitly",

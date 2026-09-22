@@ -341,9 +341,15 @@ function scriptWrite(args: Record<string, unknown>): ScriptWrite {
     );
   }
 
+  // Bytes and lines, and no third measurement. `content_bytes` is the number the
+  // bound is expressed in and the number a refusal would have quoted, and it is exact
+  // for any text; `content_lines` says what shape the script is. A `content_characters`
+  // sat here and was `String.length` — UTF-16 code units, which is 7 for "echo 👍" and
+  // more still for a joined emoji sequence. Descriptive, never a control, and beside
+  // an exact byte count it answered no question a caller has, so it is gone rather
+  // than renamed to the thing it actually measured.
   const wrote: Record<string, string | number | boolean> = {
     content_bytes: scriptByteLength(content),
-    content_characters: content.length,
     content_lines: content.split("\n").length,
     // A constant, because there is no branch above that could make it false: the
     // string in the body is the string the caller supplied. It is stated in the
