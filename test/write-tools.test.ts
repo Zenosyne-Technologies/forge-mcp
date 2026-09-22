@@ -538,7 +538,7 @@ describe("a 202 is an acceptance, never a completion", () => {
       "did not report the work as done",
     );
     expect(ACCEPTED_NOT_DONE_LABEL).toContain(
-      "do not report this as deployed, rebooted, cleared, completed or successful",
+      "do not report this as deployed, rebooted, cleared, enabled, disabled, turned on, turned off, set, completed or successful",
     );
     expect(ACCEPTED_NOT_DONE_LABEL).toContain("confirm_with");
   });

@@ -1237,8 +1237,8 @@ export function writeScopeRefusal(
  * Four of Forge's five write endpoints declare `Processing mode: async` and answer
  * **202 Accepted**, which means the request was taken, not that the work is done: a
  * deployment may still be queued, a reboot may not have begun, a reset may not have
- * landed — and any of the three may fail minutes later, long after this call
- * returned. Nothing in this server can see that, and nothing in a write result is
+ * landed, a push-to-deploy setting may not have been applied — and any of the four
+ * may fail minutes later, long after this call returned. Nothing in this server can see that, and nothing in a write result is
  * evidence of it.
  *
  * That gap is the whole hazard. A tool result that reads as completion is one a model
@@ -1248,11 +1248,21 @@ export function writeScopeRefusal(
  * `RECORD_DATA_LABEL` and `UPSTREAM_LABEL`, and every write tool names the read-back
  * that actually answers the question in `confirm_with`.
  *
- * It is deliberately the same sentence for all three tools. What differs between them
+ * It is deliberately the same sentence for all four tools. What differs between them
  * is only which tool resolves it, and that already travels in its own field.
+ *
+ * The verb list is NOT a list of the five things this server writes; it is a list of
+ * the words a model reaches for when it reports one. It grows when a write tool
+ * arrives that invites a word not already on it — `set_push_to_deploy` brought
+ * "enabled", "disabled", "turned on", "turned off" and "set", none of which the
+ * original five covered, so a model reporting "push-to-deploy is now enabled" off a
+ * 202 broke the rule this sentence exists to state without contradicting a word of
+ * it. The categorical sentence before the list carries the load and the list is meant
+ * to be redundant with it; but an enumeration under "do not report this as" is read
+ * as a set, so leaving the set short is leaving the door open.
  */
 export const ACCEPTED_NOT_DONE_LABEL =
-  "Forge ACCEPTED this request for asynchronous processing; it did not report the work as done. It may still be queued, it may be running, and it may fail after this call returned. This server cannot tell which, and nothing in this result is evidence either way — so do not report this as deployed, rebooted, cleared, completed or successful. Read the resource back with the tool named in confirm_with, and report what THAT returns.";
+  "Forge ACCEPTED this request for asynchronous processing; it did not report the work as done. It may still be queued, it may be running, and it may fail after this call returned. This server cannot tell which, and nothing in this result is evidence either way — so do not report this as deployed, rebooted, cleared, enabled, disabled, turned on, turned off, set, completed or successful. Read the resource back with the tool named in confirm_with, and report what THAT returns.";
 
 /**
  * What a write tool returns once Forge has accepted the request.
