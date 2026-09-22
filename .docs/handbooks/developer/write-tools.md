@@ -2,7 +2,7 @@
 doc: Write tools — per-tool reference
 type: handbook
 status: active
-summary: The per-tool reference for deploy_site, reboot_server, reset_deployment_state, update_deployment_script and set_push_to_deploy — request shape, arguments, what each returns, and when to reach for it. The scope gate, the acceptance/completion split, the caller-supplied body and the standing-trigger authority change are [[write-path]]'s rules; this page names arguments and result fields against them, it does not restate them.
+summary: The per-tool reference for deploy_site, reboot_server, reset_deployment_state, update_deployment_script and set_push_to_deploy — request shape, arguments, what each returns, and when to reach for it. The scope gate, the acceptance/completion split, the caller-supplied body and the standing-trigger authority change are the write-path page's rules; this page names arguments and result fields against them, it does not restate them.
 keywords: [deploy_site, reboot_server, reset_deployment_state, update_deployment_script, set_push_to_deploy, AcceptedWriteResult, AppliedWriteResult, RefusedWriteResult, confirm_with, wrote, addressed, auto_source, MAX_SENT_SCRIPT_BYTES]
 level: code
 audience: developer
