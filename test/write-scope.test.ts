@@ -1040,15 +1040,40 @@ describe("which allowlists apply is bound to a meaning, not to a spelling", () =
 });
 
 describe("the ungated form of a write tool is unobtainable", () => {
-  /** The three definitions that mutate production, by the names they are declared under. */
-  const WRITE_DEFINITIONS = [
-    "rebootServerTool",
-    "deploySiteTool",
-    "resetDeploymentStateTool",
-  ] as const;
-
-  /** The one module allowed to name them: the module that gates them. */
+  /** The one module allowed to declare — or name — them: the module that gates them. */
   const GATE_MODULE = "src/tools/index.ts";
+
+  /**
+   * How a write definition is declared in the gate module, and therefore how this
+   * block finds every one of them.
+   *
+   * This used to be a hand-written list of three names, and it went stale the
+   * ordinary way: `update_deployment_script` and `set_push_to_deploy` were added to
+   * the gate module and not to the list, so `export`ing either of them turned
+   * nothing red. A list of the things a rule applies to, kept beside the rule, is
+   * the exact defect `#43` exists to remove from the annotation side — so it is
+   * removed here too rather than extended by two strings.
+   *
+   * The names are read out of the gate module's own source, which is the same text
+   * the two assertions below are about. Nothing has to remember to add one: a write
+   * tool that is not declared here is not a write tool this server has, because
+   * `#42` moved every mutating definition into this module and `registered` can only
+   * list what it declares.
+   *
+   * It matches an `export`ed declaration too, deliberately. Matching only the
+   * private form would make the very definition this block exists to catch fall out
+   * of the list that catches it: an `export` would empty one `it.each` row rather
+   * than fail it, and the failure a reader saw would be the count anchor below
+   * complaining about arithmetic instead of "this is exported". Match both, and the
+   * exported one is derived, named, and fails the assertion that is about it.
+   */
+  const WRITE_DEFINITION_DECLARATION =
+    /^(?:export )?const (\w+): ToolDefinition = \{$/gm;
+
+  /** Every definition the gate module declares, by the name it is declared under. */
+  const WRITE_DEFINITIONS: readonly string[] = [
+    ...readFileSync(GATE_MODULE, "utf8").matchAll(WRITE_DEFINITION_DECLARATION),
+  ].map(([, name]) => name as string);
 
   function sourceFiles(root: string): string[] {
     return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {
@@ -1058,14 +1083,36 @@ describe("the ungated form of a write tool is unobtainable", () => {
     });
   }
 
+  it("finds one declaration for every write tool the registry hands out", () => {
+    // The anchor under the derivation, and the reason the derivation is honest
+    // rather than merely convenient. `it.each([])` runs no tests and reports no
+    // failure, so a pattern that stopped matching — a definition declared with a
+    // type argument, a reformatted line, a rename of `ToolDefinition` — would empty
+    // the two assertions below without emptying the suite. This one counts the
+    // declarations against the loaded registry instead of against a written-down
+    // number: every mutating definition lives in this module since #42, and
+    // `registered` can only list what the module declares, so one write tool in
+    // `tools` means exactly one declaration here. A mismatch means the pattern
+    // missed a declaration, not that a tool is missing — widen the pattern.
+    const writeTools = tools.filter(
+      (candidate) => candidate.annotations.readOnlyHint !== true,
+    );
+
+    expect(WRITE_DEFINITIONS.length).toBe(writeTools.length);
+    expect(WRITE_DEFINITIONS.length).toBeGreaterThan(0);
+  });
+
   it.each(WRITE_DEFINITIONS)("%s is not exported", (name) => {
     // The whole point of the move: the gate is applied where these are registered,
     // so a definition that could be imported and called directly would be an ungated
     // production write one `import` away — and sitting exactly where the author of
     // the next write tool would look for one to copy.
+    //
+    // The declaration itself is no longer asserted here: the name was read out of it
+    // a few lines up, so `toContain` on it would only restate the match. What the
+    // test above asserts in its place is that the match found them all.
     const source = readFileSync(GATE_MODULE, "utf8");
 
-    expect(source).toContain(`const ${name}: ToolDefinition = {`);
     expect(source).not.toContain(`export const ${name}`);
   });
 
@@ -1077,10 +1124,11 @@ describe("the ungated form of a write tool is unobtainable", () => {
         return WRITE_DEFINITIONS.some((name) => source.includes(name));
       });
 
-    // This file names them in `WRITE_DEFINITIONS` above, so it excludes itself by
-    // being the thing doing the asserting — anything else is a re-export, a direct
-    // import, or a test reaching around the registry.
-    expect(offenders).toEqual(["test/write-scope.test.ts"]);
+    // Nothing, this file included: it used to spell the three names out and so had
+    // to exempt itself, and it now reads them out of the gate module instead — so
+    // the expectation is empty and any entry is a re-export, a direct import, or a
+    // test reaching around the registry.
+    expect(offenders).toEqual([]);
   });
 
   it("leaves src/index.ts registering from the gated registry and nothing else", () => {
