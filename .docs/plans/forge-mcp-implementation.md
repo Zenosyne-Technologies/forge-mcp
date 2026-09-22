@@ -6,7 +6,7 @@ summary: The clean-room build of forge-mcp — an MCP server exposing Laravel Fo
 keywords: [mcp, laravel-forge, api, typescript, tools, deployment, organization-scoped, stdio]
 level: planning
 created: 2026-09-02
-updated: 2026-09-07
+updated: 2026-09-22
 ---
 
 # forge-mcp — implementation plan
@@ -222,6 +222,22 @@ must never read as a faithful one" principle the truncation note already enforce
 548 pass, 4 skipped. Documented in `.docs/handbooks/developer/read-tools.md` and
 `.docs/handbooks/admin/read-tools.md`. Stage 2 is complete: the read surface is now all seven
 tools; the five write tools of stage 3 remain.
+
+**Result (issue #13), closing stage 3:** the last two write tools land — `update_deployment_script`
+and `set_push_to_deploy`, module-private consts in `src/tools/index.ts`, gated like every other
+write by the registry's `withWriteScope` — bringing the registry to twelve and completing the write
+surface. `update_deployment_script` is the one write in this registry whose Forge endpoint is
+published `sync` rather than `async`: it answers `200`, reports `outcome: "applied"` instead of
+`outcome: "accepted_for_processing"`, and is the first tool whose request body carries a
+caller-supplied value — `content`, sent byte-exact (no neutralisation, no truncation; refused
+outright past `MAX_SENT_SCRIPT_BYTES`, 65,536 bytes, a bound this server sets because Forge
+publishes none on that field) and `auto_source`, read for presence so an omitted argument and an
+explicit `null` produce different request bodies. `set_push_to_deploy` takes `enabled` as an
+explicit end state, never a toggle, and — once turned on — delegates the ability to run the site's
+deployment script to anyone who can push to the deployed branch: a standing trigger the write scope
+gate constrains only at the point of turning it on, never afterward. Documented in
+`.docs/handbooks/developer/write-path.md` and `.docs/handbooks/admin/configuration.md`. Stage 3 is
+complete: the registry now holds all twelve planned tools.
 
 ## Testing
 
