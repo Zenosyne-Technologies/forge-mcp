@@ -15,6 +15,7 @@ related:
   - "[[read-tools]]"
   - "[[error-rendering]]"
   - "[[configuration]]"
+  - "[[write-tools]]"
 created: 2026-09-22
 updated: 2026-09-22
 ---
@@ -92,7 +93,7 @@ A write that receives **no HTTP answer at all** — a timeout, a dropped connect
 
 `update_deployment_script` is the only operation in Forge's write surface published as `sync`, and the only one of the five write tools that answers `200` rather than `202`. It is also the only tool that reports `outcome: "applied"` — every other write on this server reports `outcome: "accepted_for_processing"`. The distinction the rest of this page draws between an acceptance and a completion is exactly the distinction between these two tools: four writes hand a caller an acceptance and a read-back to resolve it later; this one hands a caller a completed change and a description of what it sent.
 
-`AppliedWriteResult` (`appliedSynchronously` in `src/tools/common.ts`) carries the same `addressed` and `confirm_with` fields as `AcceptedWriteResult`, plus `wrote` in place of `accepted_notice` — a record of `content_bytes`, `content_lines`, `content_sent_verbatim` and the `auto_source` state, computed from the request body this server built, never from Forge's response. `sendWrite` discards whatever Forge answers on this call exactly as it does on the other four, so `wrote` is a measurement of what was sent, not a report of what Forge said back — the same structural guarantee as `AcceptedWriteResult`'s, carried by a different shape because this write has something true to say about itself that an acceptance does not. If Forge ever starts answering this endpoint `202`, the operation has silently become asynchronous and "done, not queued" is stale; nothing here reads the status, so nothing here would notice — `confirm_with` (`get_deployment_script`) is what would catch it, not this tool's own result.
+`AppliedWriteResult` (`appliedSynchronously` in `src/tools/common.ts`) carries the same `addressed` and `confirm_with` fields as `AcceptedWriteResult`, `applied_notice` in place of `accepted_notice`, `outcome: "applied"` in place of `outcome: "accepted_for_processing"`, and `wrote` — an added fifth field with no counterpart on `AcceptedWriteResult` — a record of `content_bytes`, `content_lines`, `content_sent_verbatim` and the `auto_source` state, computed from the request body this server built, never from Forge's response. `sendWrite` discards whatever Forge answers on this call exactly as it does on the other four, so `wrote` is a measurement of what was sent, not a report of what Forge said back — the same structural guarantee as `AcceptedWriteResult`'s, carried by a different shape because this write has something true to say about itself that an acceptance does not. If Forge ever starts answering this endpoint `202`, the operation has silently become asynchronous and "done, not queued" is stale; nothing here reads the status, so nothing here would notice — `confirm_with` (`get_deployment_script`) is what would catch it, not this tool's own result.
 
 ## The one write with a caller-supplied body
 
@@ -113,6 +114,6 @@ The composition with `update_deployment_script` is deliberate and belongs here, 
 ## Connects to
 
 - [[upstream-text]] — the same neutralisation, 200-character bound and double redaction apply on the one place a write quotes upstream text: its own error branch, when Forge answers with a status this server did receive (403/404/422). It also documents where the shared allowlist rule's guarantee stops — mechanism, not persuasion — a distinction that starts to matter once faithfully-rendered upstream text shares a context with tools that reboot servers. It also documents `neutraliseUpstreamScript`, the read-path transform this page's byte-exact write rule deliberately does not apply on the way out.
-- [[read-tools]] — `get_deployments`, `get_server_status` and `get_site`, the three read-backs every write tool names, and the shared coercion/pagination rules `src/tools/common.ts` also carries; also where the read path's own, deliberately different, argument reading is documented, and where `get_deployment_script`'s own byte-exactness on the read side is documented.
+- [[read-tools]] — `get_deployments`, `get_server_status`, `get_site` and `get_deployment_script`, the four read-backs every write tool names, and the shared coercion/pagination rules `src/tools/common.ts` also carries; also where the read path's own, deliberately different, argument reading is documented, and where `get_deployment_script`'s own byte-exactness on the read side is documented.
 - [[error-rendering]] — the failure-side rendering a write's error branch shares byte-for-byte with the read path.
 - [[configuration]] — the operator-facing side of the same gate: the exact environment variables, the accepted value, what the refusal looks like, and why it narrows this server's own behaviour rather than the token's.

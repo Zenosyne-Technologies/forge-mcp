@@ -15,6 +15,7 @@ sources:
 related:
   - "[[configuration]]"
   - "[[error-messages]]"
+  - "[[deploying-and-server-actions]]"
 created: 2026-09-22
 updated: 2026-09-22
 ---
@@ -91,8 +92,8 @@ If either of those notes appears, treat the script you were shown as a close, in
 
 ## What this won't help with
 
-This only covers reading information about existing servers, sites and deployments. It has nothing to do with provisioning a new server, managing DNS or certificates, administering a database, or the Laravel-specific tools some sites use (Horizon, Octane, Pulse, Reverb) — those are handled elsewhere.
+This only covers reading information about existing servers, sites and deployments — it never changes anything. Deploying a site, rebooting a server, clearing a stuck deployment, replacing what a deployment runs, and turning automatic deploy-on-push on or off are covered in [[deploying-and-server-actions]] instead. This page also has nothing to do with provisioning a new server, managing DNS or certificates, administering a database, or the Laravel-specific tools some sites use (Horizon, Octane, Pulse, Reverb) — those are handled elsewhere.
 
 ## See also
 
-[[configuration]] for how the environment this runs in is set up, and [[error-messages]] for what it means when a request about a server or site fails and quotes text Forge itself reported.
+[[configuration]] for how the environment this runs in is set up, [[error-messages]] for what it means when a request about a server or site fails and quotes text Forge itself reported, and [[deploying-and-server-actions]] for the five actions that can actually change a server or site.

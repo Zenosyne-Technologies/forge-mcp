@@ -19,6 +19,7 @@ related:
   - "[[error-rendering]]"
   - "[[upstream-text]]"
   - "[[write-path]]"
+  - "[[write-tools]]"
 created: 2026-09-03
 updated: 2026-09-22
 ---
@@ -27,7 +28,7 @@ updated: 2026-09-22
 
 ## Why this exists
 
-`list_servers`, `get_server` and `list_sites` (`src/tools/servers.ts`, `src/tools/sites.ts`) were this server's first agent-callable surface — stage 1 of the build order recorded in `src/tools/index.ts`. `get_server_status`, `get_site`, `get_deployments` and `get_deployment_script` are stage 2's remaining four, completing the read surface at seven tools (registration order: `list_servers`, `get_server`, `get_server_status`, `list_sites`, `get_site`, `get_deployments`, `get_deployment_script`); five write tools follow at stage 3. Every field any of them returns reaches a model that will, by stage 3, also hold `reboot_server` and `update_deployment_script`, so the four rules in `src/tools/common.ts` are enforced once, centrally, rather than per tool: project by whitelist, bound every scalar, bound the whole result, and label every result as data. This page is that contract; [[error-rendering]] is its counterpart for the failure path.
+`list_servers`, `get_server` and `list_sites` (`src/tools/servers.ts`, `src/tools/sites.ts`) were this server's first agent-callable surface — stage 1 of the build order recorded in `src/tools/index.ts`. `get_server_status`, `get_site`, `get_deployments` and `get_deployment_script` are stage 2's remaining four, completing the read surface at seven tools (registration order: `list_servers`, `get_server`, `get_server_status`, `list_sites`, `get_site`, `get_deployments`, `get_deployment_script`). Stage 3 added the five write tools alongside these seven, for twelve tools total. Every field any of the seven read tools returns reaches a model that also holds `reboot_server` and `update_deployment_script`, so the four rules in `src/tools/common.ts` are enforced once, centrally, rather than per tool: project by whitelist, bound every scalar, bound the whole result, and label every result as data. This page is that contract; [[error-rendering]] is its counterpart for the failure path, and [[write-tools]] is the equivalent reference for the five write tools.
 
 ## Annotations: a machine-readable read/write split
 
