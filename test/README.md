@@ -39,8 +39,9 @@ no suite can forget to opt in), for every test file:
    `fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, why, reply)`, which answers that
    one fake's writes with a `Response` built in this directory — for the things a
    refused attempt cannot reach: a `202 Accepted` the tool has to read, the `200` the
-   one synchronous write reads, and the 403/404/422 mapping on a write path. Nothing leaves the process on either path:
-   guarantee 1 is untouched, and a write has no route to a socket.
+   one synchronous write reads, and the 403/404/422 mapping on a write path. Nothing
+   leaves the process on either path: guarantee 1 is untouched, and a write has no
+   route to a socket.
    An after-each check re-reads what was actually *served*, subtracts what a sanctioned
    helper answered, and fails the test on anything left. That check covers any injected
    fetch used through the client: `setup.ts` wraps `ForgeClient.prototype.request`, so a
@@ -395,9 +396,9 @@ this directory's support files at all.
 - **The exception is one named helper, opted into at the call site.**
   `fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, why, reply)` answers that fake's
   writes with a canned `Response` — for `202 Accepted` handling, the one synchronous
-  write's `200`, and write-path error mapping, and for nothing else. It cannot be switched on for a file or for a run, it
-  cannot be built without importing the symbol and stating a reason, and it serves
-  nothing over a network.
+  write's `200`, and write-path error mapping, and for nothing else. It cannot be
+  switched on for a file or for a run, it cannot be built without importing the symbol
+  and stating a reason, and it serves nothing over a network.
 - **The second lock was not relaxed, only taught the difference.** The after-each check
   in `test/support/setup.ts` still hard-asserts that **zero** non-GET requests were
   served — by the fake or by any fetch used through `ForgeClient` — except the exact
