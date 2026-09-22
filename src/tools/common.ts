@@ -1238,8 +1238,8 @@ export function writeScopeRefusal(
  * **202 Accepted**, which means the request was taken, not that the work is done: a
  * deployment may still be queued, a reboot may not have begun, a reset may not have
  * landed, a push-to-deploy setting may not have been applied — and any of the four
- * may fail minutes later, long after this call returned. Nothing in this server can see that, and nothing in a write result is
- * evidence of it.
+ * may fail minutes later, long after this call returned. Nothing in this server can
+ * see that, and nothing in a write result is evidence of it.
  *
  * That gap is the whole hazard. A tool result that reads as completion is one a model
  * reports as completion, and "deployed" said on the strength of a 202 is a false
