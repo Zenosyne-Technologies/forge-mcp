@@ -37,9 +37,9 @@ no suite can forget to opt in), for every test file:
    other method, so a write tool's test asserts the request its tool *constructed* and
    nothing is answered at all. The single exception is
    `fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, why, reply)`, which answers that
-   one fake's writes with a `Response` built in this directory — for the two things a
-   refused attempt cannot reach, a `202 Accepted` the tool has to read and the
-   403/404/422 mapping on a write path. Nothing leaves the process on either path:
+   one fake's writes with a `Response` built in this directory — for the things a
+   refused attempt cannot reach: a `202 Accepted` the tool has to read, the `200` the
+   one synchronous write reads, and the 403/404/422 mapping on a write path. Nothing leaves the process on either path:
    guarantee 1 is untouched, and a write has no route to a socket.
    An after-each check re-reads what was actually *served*, subtracts what a sanctioned
    helper answered, and fails the test on anything left. That check covers any injected
@@ -187,7 +187,8 @@ right path with the wrong payload is wrong in the way that matters, and a ledger
 
 ### Serving a write
 
-Two things an attempt cannot reach: a `202 Accepted` the tool has to read back, and the
+Three things an attempt cannot reach: a `202 Accepted` the tool has to read back, the
+`200` `update_deployment_script` gets from the one synchronous write endpoint, and the
 403/404/422 mapping on a write path. One named helper answers those, and only those:
 
 ```ts
@@ -393,8 +394,8 @@ this directory's support files at all.
   way is the exception, not the rule.
 - **The exception is one named helper, opted into at the call site.**
   `fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, why, reply)` answers that fake's
-  writes with a canned `Response` — for `202 Accepted` handling and write-path error
-  mapping, and for nothing else. It cannot be switched on for a file or for a run, it
+  writes with a canned `Response` — for `202 Accepted` handling, the one synchronous
+  write's `200`, and write-path error mapping, and for nothing else. It cannot be switched on for a file or for a run, it
   cannot be built without importing the symbol and stating a reason, and it serves
   nothing over a network.
 - **The second lock was not relaxed, only taught the difference.** The after-each check
