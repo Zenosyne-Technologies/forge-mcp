@@ -316,6 +316,106 @@ describe("a handler cannot reach sendWrite without its own gate having run", () 
     expect(fault).not.toContain(WRITE_OUT_OF_SCOPE_LABEL);
   });
 
+  /** A name that type-checks at the call site and is not one. */
+  const NO_NAME = undefined as unknown as string;
+
+  it("refuses a write that supplies no tool name, outside any gate", async () => {
+    /*
+     * The one input for which the comparison failed OPEN. With no gate in force the
+     * held capability is `undefined`; a caller that also supplied no name made
+     * `held !== tool` false, and the write went out with no scope check, no
+     * allowlist and no fault. `sendWrite(undefined as unknown as string, …)`
+     * type-checks wherever the name is an expression rather than a literal — a
+     * constants lookup that missed, a record index — which is what a registry entry
+     * for the next write tool is most likely to contain.
+     */
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+    const forge = fakeFetch({ body: {} });
+    const ctx = contextFor(forge);
+    let entered = false;
+
+    const error = await sendWrite(
+      NO_NAME,
+      async () => {
+        entered = true;
+        return ctx.client.request<unknown>(
+          "POST",
+          `/orgs/${ORG}/servers/${SERVER}/actions`,
+          { action: "reboot" },
+        );
+      },
+      "nothing, because this must never be reached",
+    )
+      .then(() => undefined)
+      .catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe(ungatedWriteFault(NO_NAME));
+    // `send` was never entered, so nothing was built, attempted or refused.
+    expect(entered).toBe(false);
+    expect(forge.calls).toEqual([]);
+  });
+
+  it("refuses a nameless write from inside a real gate too", async () => {
+    // The same defect one step along: a gated handler holding a genuine capability,
+    // whose sendWrite call supplies no name. There is still nothing to compare.
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+    const forge = fakeFetch({ body: {} });
+    let entered = false;
+
+    const nameless: ToolDefinition = {
+      name: "nameless_write",
+      title: "Nameless write",
+      description: "A gated write tool whose sendWrite call supplies no name.",
+      inputSchema: { server_id: z.string() },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+      },
+      handler: async (_args: Record<string, unknown>, ctx: ToolContext) => {
+        await sendWrite(
+          NO_NAME,
+          async () => {
+            entered = true;
+            return ctx.client.request<unknown>(
+              "POST",
+              `/orgs/${ORG}/servers/${SERVER}/actions`,
+              { action: "reboot" },
+            );
+          },
+          "nothing, because this must never be reached",
+        );
+        return { reboot: "accepted" };
+      },
+    };
+
+    const error = await withWriteScope(nameless)
+      .handler({ server_id: SERVER }, contextFor(forge))
+      .then(() => undefined)
+      .catch((thrown: unknown) => thrown);
+
+    expect((error as Error).message).toBe(ungatedWriteFault(NO_NAME, "nameless_write"));
+    expect(entered).toBe(false);
+    expect(forge.calls).toEqual([]);
+  });
+
+  it("describes a nameless write without rendering a name it does not have", () => {
+    const fault = ungatedWriteFault(NO_NAME);
+
+    // The message this project would otherwise have shipped reads "undefined reached
+    // sendWrite", which describes a bug in the message rather than the one it is
+    // reporting. The nameless branch is chosen before either of the other two, so
+    // the held capability cannot put a name back into it either.
+    expect(fault).not.toContain("undefined");
+    expect(ungatedWriteFault(NO_NAME, "outer_write")).toBe(fault);
+    expect(fault).toContain("with no tool name");
+    expect(fault).toContain("nothing was sent to Forge");
+    expect(fault).toContain("not one to retry");
+    expect(fault).toContain("pass the name the tool's own definition declares");
+    expect(fault).not.toContain(WRITE_OUT_OF_SCOPE_LABEL);
+  });
+
   it("leaves a gated write tool able to write, which is the point", async () => {
     // The complement, driven from the registry: whatever the capability check costs,
     // it must cost the correctly-annotated tools nothing. Each one is run with its

@@ -1378,9 +1378,18 @@ export function withinWriteGate<T>(
  * rewritten; it is why this text may name a tool at all, and it names nothing else —
  * no argument, no id, no environment value, no organization.
  *
- * Two ways to arrive, and they are different defects with different fixes, so they
+ * Three ways to arrive, and they are different defects with different fixes, so they
  * get different sentences:
  *
+ *  - **No name.** `sendWrite` was handed something that is not a tool name at all —
+ *    a constants lookup that missed, an index into a `Record<string, string>`, a
+ *    name threaded through a variable that turned out `undefined`. It is named
+ *    FIRST, before either case below, because with no name there is nothing to
+ *    compare and no honest way to describe the other two: rendering the name into
+ *    "undefined reached sendWrite" would read as a bug in this message rather than
+ *    as the defect it is reporting. Types do not settle this on their own — the
+ *    parameter is `string`, and the value that reproduced it came from a call site
+ *    that type-checked.
  *  - **No capability at all.** The tool is annotated `readOnlyHint: true`, so
  *    `withWriteScope` handed it back untouched and the operator's write scope never
  *    ran in front of it. Fix: annotate it `readOnlyHint: false`, or stop it writing.
@@ -1402,6 +1411,9 @@ export function withinWriteGate<T>(
  * @returns The fault message, for a thrown `Error`.
  */
 export function ungatedWriteFault(tool: string, held?: string): string {
+  if (typeof tool !== "string" || tool.trim() === "") {
+    return `A write was attempted with no tool name, so nothing was sent to Forge. This is a defect in this repository, not a Forge error, not a transient failure and not one to retry. sendWrite is given the name of the tool performing the write and compares it against the capability the registry's gate issued for that tool, so a call that supplies no name supplies nothing to compare: whatever produced it — a constants lookup that missed, an index into a record, a name threaded through a variable — did not produce a tool name. Fix the call: pass the name the tool's own definition declares, spelled the same way.`;
+  }
   if (held === undefined) {
     return `${tool} reached sendWrite without passing the write scope gate, so nothing was sent to Forge. This is a defect in this repository, not a Forge error, not a transient failure and not one to retry. withWriteScope gates a tool only when its annotations.readOnlyHint is false; a tool annotated readOnlyHint: true is registered untouched, so this handler never had the operator's write scope applied to it and its write would have been unscoped. Fix the tool, not the call: annotate it readOnlyHint: false so FORGE_WRITES_ENABLED and the id allowlists apply to it, or stop its handler writing.`;
   }
@@ -1446,6 +1458,16 @@ export function ungatedWriteFault(tool: string, held?: string): string {
  * call chain, so "some gate ran" is a question a delegated write answers yes to. See
  * the block above `withinWriteGate`.
  *
+ * THE ABSENCE OF A CAPABILITY IS TESTED ON ITS OWN, ahead of the comparison, and the
+ * disjunct is not redundant. `held` is `undefined` when no gate is in force, so a
+ * caller that also supplied no name made `held !== tool` FALSE and was granted the
+ * write — the one input for which this guarantee failed open, and in the direction
+ * everything here argues against. `sendWrite(undefined as unknown as string, …)`
+ * type-checks at a call site that reads an expression rather than a literal, which
+ * is what the next write tool's registry entry is most likely to do. So no
+ * capability is a refusal on its own terms, whatever the caller passed, and the
+ * comparison only decides WHOSE capability it is.
+ *
  * @param tool The calling tool's own `name`, compared against the gate in force.
  * @param send Issues the request. Called only once this tool's gate is proven.
  * @param confirm_with The read-back that resolves an unknown outcome.
@@ -1456,7 +1478,9 @@ export async function sendWrite(
   confirm_with: string,
 ): Promise<void> {
   const held = writeGate.getStore();
-  if (held !== tool) throw new Error(ungatedWriteFault(tool, held));
+  if (held === undefined || held !== tool) {
+    throw new Error(ungatedWriteFault(tool, held));
+  }
 
   try {
     await send();
