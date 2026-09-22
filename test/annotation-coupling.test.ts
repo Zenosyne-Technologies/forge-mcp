@@ -11,6 +11,7 @@ import {
   type ToolDefinition,
 } from "../src/tools/index.js";
 import {
+  emittedForm,
   sendWrite,
   ungatedWriteFault,
   WRITE_OUT_OF_SCOPE_LABEL,
@@ -21,7 +22,7 @@ import { fakeFetch, type FakeFetch } from "./support/fake-fetch.js";
  * What a tool ANNOTATES about itself, against what its handler DOES.
  *
  * `ToolDefinition` lets any handler carry any annotation, and until this file
- * nothing checked the two against each other in either direction. Two defects, one
+ * nothing checked the two against each other in either direction. Three defects, one
  * theme — a control is only as good as the thing it keys off:
  *
  *  1. A tool annotated `readOnlyHint: true` whose handler writes. The annotation is
@@ -32,6 +33,8 @@ import { fakeFetch, type FakeFetch } from "./support/fake-fetch.js";
  *     `withWriteScope` returns such a definition untouched — correctly, because the
  *     read surface must not depend on the gate — so the operator's write scope never
  *     ran in front of it.
+ *  3. A schema edited after the check that validated it. The vocabulary check runs
+ *     once at load; `"site_id" in inputSchema` is read on every call.
  *
  * Every test here is driven from the registry or from a definition built in the
  * test, never from a list of tool names: a hand-written list checks membership, and
@@ -249,5 +252,78 @@ describe("a handler cannot reach sendWrite without the gate having run", () => {
       expect(forge.calls.length).toBe(1);
       expect(forge.calls[0]?.method).not.toBe("GET");
     }
+  });
+});
+
+describe("a schema cannot be edited after the check that validated it", () => {
+  /** Every registered write tool whose own schema declares a site. */
+  const SITE_SCOPED = tools.filter(
+    (candidate) =>
+      candidate.annotations.readOnlyHint !== true &&
+      "site_id" in candidate.inputSchema,
+  );
+
+  it("freezes every registered definition, its schema and its annotations", () => {
+    expect(Object.isFrozen(tools)).toBe(true);
+    expect(tools.length).toBeGreaterThan(0);
+
+    for (const definition of tools) {
+      expect(Object.isFrozen(definition)).toBe(true);
+      expect(Object.isFrozen(definition.inputSchema)).toBe(true);
+      expect(Object.isFrozen(definition.annotations)).toBe(true);
+    }
+  });
+
+  it("refuses the deletion that used to disarm the site allowlist", async () => {
+    /*
+     * The reproduced mutation, verbatim in shape: remove `site_id` from a registered
+     * write tool's schema and `writeScopeRefusal` stops consulting
+     * FORGE_WRITABLE_SITE_IDS for it, because which allowlists apply is decided by
+     * the key's presence. The vocabulary check that validated the schema ran once,
+     * at load, and does not run again.
+     */
+    expect(SITE_SCOPED.length).toBeGreaterThan(0);
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+    process.env["FORGE_WRITABLE_SITE_IDS"] = "9999";
+
+    for (const definition of SITE_SCOPED) {
+      const schema = definition.inputSchema as Record<string, unknown>;
+
+      // ESM is always strict, so this throws rather than quietly answering false.
+      expect(() => {
+        delete schema["site_id"];
+      }).toThrow(TypeError);
+      expect("site_id" in definition.inputSchema).toBe(true);
+
+      // And the allowlist it would have disarmed is still doing its job.
+      const forge = fakeFetch({ body: {} });
+      const result = await definition.handler(
+        { server_id: SERVER, site_id: SITE },
+        contextFor(forge),
+      );
+
+      expect(emittedForm(result)).toContain("refused_by_configuration");
+      expect(forge.calls).toEqual([]);
+    }
+  });
+
+  it("refuses to add, replace or reorder anything the registry hands out", () => {
+    const first = tools[0];
+    if (!first) throw new Error("the registry is empty");
+
+    // The same accident one layer out: a host-filter or a schema-normalising layer
+    // rewriting the array, an entry, or the annotation a host reads.
+    expect(() => {
+      (tools as ToolDefinition[]).push(first);
+    }).toThrow(TypeError);
+    expect(() => {
+      (tools as ToolDefinition[])[0] = first;
+    }).toThrow(TypeError);
+    expect(() => {
+      (first.annotations as { readOnlyHint: boolean }).readOnlyHint = true;
+    }).toThrow(TypeError);
+    expect(() => {
+      (first as { name: string }).name = "renamed";
+    }).toThrow(TypeError);
   });
 });
