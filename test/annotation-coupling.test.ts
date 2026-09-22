@@ -370,36 +370,79 @@ describe("an argument nobody passed is absent, whatever the prototype says", () 
       "site_id" in candidate.inputSchema,
   );
 
-  it("refuses the write a polluted prototype used to address", async () => {
-    /*
-     * The reproduction, in the environment that makes it worst: writes on and NO
-     * site allowlist, so nothing else is standing in the way. Unpolluted, the call
-     * refuses because `site_id` is missing and a missing id is not a usable path
-     * segment. Polluted, the plain lookup answered "5" and the tool built
-     * `…/sites/5/deployments` — an addressed production write to an id no caller
-     * named. Both readings must be the same reading.
-     */
-    expect(SITE_SCOPED.length).toBeGreaterThan(0);
-    process.env["FORGE_WRITES_ENABLED"] = "1";
+  /**
+   * Every (write tool, addressing argument) pair the REGISTRY declares.
+   *
+   * Driven from `tools` and from each tool's own `inputSchema`, for the reason the
+   * first describe in this file is: the handler-layer own-property read is a
+   * property of every write tool, and a version of this test naming `reboot_server`
+   * would prove it of `reboot_server`. The two tools `#13` adds are covered the day
+   * they register, with nothing to remember.
+   *
+   * It is the narrow site-scoped test this replaces, generalised: same assertions,
+   * every non-read-only tool instead of the site-scoped ones, and every addressing
+   * argument each declares instead of `site_id` alone. The gap that closes is the
+   * one that reboots servers — `reboot_server` declares only `server_id`, so the
+   * site-scoped filter never reached it, and its complement below sets an allowlist
+   * and therefore exercises the GATE rather than the handler's own read.
+   */
+  const ADDRESSED = tools
+    .filter((candidate) => candidate.annotations.readOnlyHint !== true)
+    .flatMap((definition) =>
+      Object.keys(definition.inputSchema)
+        .filter((key) => key.endsWith("_id"))
+        .map(
+          (field) =>
+            [`${definition.name} / ${field}`, definition, field] as const,
+        ),
+    );
 
-    await withPollutedPrototype("site_id", "5", async () => {
-      for (const definition of SITE_SCOPED) {
-        const forge = fakeFetch({ body: {} });
+  it("has an addressing argument to pollute for every write tool", () => {
+    expect(ADDRESSED.length).toBeGreaterThan(0);
+    expect(new Set(ADDRESSED.map(([, definition]) => definition.name)).size).toBe(
+      tools.filter((candidate) => candidate.annotations.readOnlyHint !== true)
+        .length,
+    );
+  });
 
+  it.each(ADDRESSED)(
+    "%s is absent when no caller passed it",
+    async (_label, definition, field) => {
+      /*
+       * The environment that makes this worst, and the one the narrower test did not
+       * reach: writes ON and NO allowlist at all, so the gate is not what refuses and
+       * the handler's own read is the only thing between an omitted argument and an
+       * addressed production write. Every OTHER id the tool declares is supplied, so
+       * the single polluted one is the single difference.
+       *
+       * Unpolluted, the call refuses because a missing id is not a usable path
+       * segment. Polluted, a plain `args[field]` answered "7" and the tool built the
+       * path around it — a reboot or a deployment addressed by an id no caller named.
+       * Both readings must be the same reading.
+       */
+      process.env["FORGE_WRITES_ENABLED"] = "1";
+      const args = Object.fromEntries(
+        Object.keys(definition.inputSchema)
+          .filter((key) => key.endsWith("_id") && key !== field)
+          .map((key) => [key, key === "site_id" ? SITE : SERVER]),
+      );
+      const forge = fakeFetch({ body: {} });
+
+      await withPollutedPrototype(field, "7", async () => {
         const error = await definition
-          .handler({ server_id: SERVER }, contextFor(forge))
+          .handler(args, contextFor(forge))
           .then(() => undefined)
           .catch((thrown: unknown) => thrown);
 
         // The same ForgeError the unpolluted call raises, and the same nothing sent.
         expect(error).toBeInstanceOf(ForgeError);
         expect((error as ForgeError).message).toContain(
-          "site_id is missing or is not a usable Forge identifier",
+          `${field} is missing or is not a usable Forge identifier`,
         );
         expect(forge.calls).toEqual([]);
-      }
-    });
-  });
+      });
+    },
+  );
 
   it("keeps the allowlist reading an omitted id as absent, not as inherited", async () => {
     // The gate's own half of the same read: with the site list narrowed to the
