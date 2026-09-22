@@ -340,6 +340,115 @@ describe("a handler cannot reach sendWrite without its own gate having run", () 
   });
 });
 
+describe("an argument nobody passed is absent, whatever the prototype says", () => {
+  /**
+   * Plants an inherited property and guarantees it is gone again.
+   *
+   * `args[name]` is an ordinary property lookup, so on an OMITTED argument it walks
+   * to `Object.prototype` and answers whatever is there. The restore is in a
+   * `finally` and is not optional: a leaked `Object.prototype` key outlives the
+   * test, is visible to every later test in the run, and would turn one red test
+   * into an unreadable cascade.
+   */
+  async function withPollutedPrototype(
+    key: string,
+    value: string,
+    run: () => Promise<void>,
+  ): Promise<void> {
+    const proto = Object.prototype as unknown as Record<string, unknown>;
+    proto[key] = value;
+    try {
+      await run();
+    } finally {
+      delete proto[key];
+    }
+  }
+
+  const SITE_SCOPED = tools.filter(
+    (candidate) =>
+      candidate.annotations.readOnlyHint !== true &&
+      "site_id" in candidate.inputSchema,
+  );
+
+  it("refuses the write a polluted prototype used to address", async () => {
+    /*
+     * The reproduction, in the environment that makes it worst: writes on and NO
+     * site allowlist, so nothing else is standing in the way. Unpolluted, the call
+     * refuses because `site_id` is missing and a missing id is not a usable path
+     * segment. Polluted, the plain lookup answered "5" and the tool built
+     * `…/sites/5/deployments` — an addressed production write to an id no caller
+     * named. Both readings must be the same reading.
+     */
+    expect(SITE_SCOPED.length).toBeGreaterThan(0);
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+
+    await withPollutedPrototype("site_id", "5", async () => {
+      for (const definition of SITE_SCOPED) {
+        const forge = fakeFetch({ body: {} });
+
+        const error = await definition
+          .handler({ server_id: SERVER }, contextFor(forge))
+          .then(() => undefined)
+          .catch((thrown: unknown) => thrown);
+
+        // The same ForgeError the unpolluted call raises, and the same nothing sent.
+        expect(error).toBeInstanceOf(ForgeError);
+        expect((error as ForgeError).message).toContain(
+          "site_id is missing or is not a usable Forge identifier",
+        );
+        expect(forge.calls).toEqual([]);
+      }
+    });
+  });
+
+  it("keeps the allowlist reading an omitted id as absent, not as inherited", async () => {
+    // The gate's own half of the same read: with the site list narrowed to the
+    // planted value, a call that omits `site_id` must still be refused rather than
+    // matched against a value it never supplied.
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+    process.env["FORGE_WRITABLE_SITE_IDS"] = "5";
+
+    await withPollutedPrototype("site_id", "5", async () => {
+      for (const definition of SITE_SCOPED) {
+        const forge = fakeFetch({ body: {} });
+
+        const result = await definition
+          .handler({ server_id: SERVER }, contextFor(forge))
+          .catch((thrown: unknown) => thrown);
+
+        expect(emittedForm(result)).toContain("refused_by_configuration");
+        expect(forge.calls).toEqual([]);
+      }
+    });
+  });
+
+  it("reads server_id the same way", async () => {
+    // The other addressing argument, and the coarser write: a reboot takes down
+    // every site on the box.
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+    process.env["FORGE_WRITABLE_SERVER_IDS"] = "5";
+    const serverOnly = tools.filter(
+      (candidate) =>
+        candidate.annotations.readOnlyHint !== true &&
+        !("site_id" in candidate.inputSchema),
+    );
+    expect(serverOnly.length).toBeGreaterThan(0);
+
+    await withPollutedPrototype("server_id", "5", async () => {
+      for (const definition of serverOnly) {
+        const forge = fakeFetch({ body: {} });
+
+        const result = await definition
+          .handler({}, contextFor(forge))
+          .catch((thrown: unknown) => thrown);
+
+        expect(emittedForm(result)).toContain("refused_by_configuration");
+        expect(forge.calls).toEqual([]);
+      }
+    });
+  });
+});
+
 describe("a schema cannot be edited after the check that validated it", () => {
   /** Every registered write tool whose own schema declares a site. */
   const SITE_SCOPED = tools.filter(

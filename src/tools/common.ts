@@ -232,6 +232,61 @@ export function requirePathSegment(raw: unknown, field: string): string {
   return value;
 }
 
+/**
+ * Reads one argument, and only when the caller's own object carries it.
+ *
+ * `args[name]` is an ordinary property lookup, so on an argument the caller OMITTED
+ * it walks the prototype chain to `Object.prototype` and answers whatever is there:
+ * `Object.prototype.site_id = "5"` turned `deploy_site.handler({ server_id: "1" })`
+ * — a call that otherwise refuses, because an absent id is on no allowlist and is
+ * not a usable path segment — into `POST …/servers/1/sites/5/deployments`. An
+ * omission became an addressed write, to an id no caller named.
+ *
+ * It is the defect `environmentValue` already closes for `process.env`, one layer
+ * over, and it gets the same answer for the same reason: presence is `Object.hasOwn`
+ * and nothing else. Neither is reachable today — the MCP SDK rejects a missing
+ * required argument before a handler runs, verified, and nothing in this process
+ * pollutes a prototype: the only `JSON.parse` is on an upstream response body, and
+ * nothing merges or spreads parsed input into an object. Both are closed anyway,
+ * because the cost is one call and what they flip is "refuse" to "write".
+ *
+ * THE WRITE PATH READS THIS WAY AND THE READ PATH DOES NOT, deliberately. What a
+ * polluted prototype buys on a read is a wrong read — a listing of a server nobody
+ * asked for, bounded and projected like any other — and what it buys here is a
+ * production mutation addressed by a value no caller supplied. If you are unifying
+ * the two, unify them towards this one.
+ *
+ * @param args the arguments as the model sent them
+ * @param field the argument's name
+ * @returns the value the caller actually supplied, or `undefined`
+ */
+function argumentValue(
+  args: Record<string, unknown>,
+  field: string,
+): unknown {
+  return Object.hasOwn(args, field) ? args[field] : undefined;
+}
+
+/**
+ * Reads one addressing argument off a write's own arguments and validates it.
+ *
+ * The pairing exists so the correct read is the convenient one: a write tool that
+ * reaches for `requirePathSegment(args["site_id"], "site_id")` is one prototype key
+ * away from addressing a write nobody asked for, and the way to stop that being
+ * written again is for the shorter spelling to be the safe one.
+ *
+ * @param args the arguments as the model sent them
+ * @param field the argument's name, also used for the failure message
+ * @returns the identifier, safe to splice into a Forge API path
+ * @throws ForgeError when the caller supplied no such argument, or an unusable one
+ */
+export function pathArgument(
+  args: Record<string, unknown>,
+  field: string,
+): string {
+  return requirePathSegment(argumentValue(args, field), field);
+}
+
 export interface PageArgs {
   pageSize: number;
   cursor: string | undefined;
@@ -1138,7 +1193,14 @@ export function writeScopeRefusal(
   // the same one: no.
   const understood = scopeVocabularyFault(inputSchema) === undefined;
   const enabled = configuredValue(WRITES_ENABLED_VAR) === WRITES_ENABLED_VALUE;
-  const serverInScope = withinAllowlist(WRITABLE_SERVERS_VAR, args["server_id"]);
+  // Own properties only, on both ids — see `argumentValue`. An argument the caller
+  // omitted must read as absent here, because absent is what fails closed; read
+  // through the prototype chain it reads as whatever was planted there, and the
+  // allowlist then matches a value no caller supplied.
+  const serverInScope = withinAllowlist(
+    WRITABLE_SERVERS_VAR,
+    argumentValue(args, "server_id"),
+  );
   // The site list is consulted only by a tool that DECLARES a site. A reboot takes
   // down every site on the box and names none of them, so narrowing SITES must not
   // read as narrowing that — an operator who wants reboots narrowed names servers.
@@ -1146,7 +1208,7 @@ export function writeScopeRefusal(
   // absent id is on no list.
   const siteInScope =
     !("site_id" in inputSchema) ||
-    withinAllowlist(WRITABLE_SITES_VAR, args["site_id"]);
+    withinAllowlist(WRITABLE_SITES_VAR, argumentValue(args, "site_id"));
 
   // Both lists, not whichever one was reached first: a site-scoped write satisfies
   // the site list AND the server list, because the site sits on the server and a

@@ -3,7 +3,7 @@ import type { ForgeClient } from "../client.js";
 import type { OrganizationResolver } from "../org.js";
 import {
   acceptedForProcessing,
-  requirePathSegment,
+  pathArgument,
   scopeVocabularyFault,
   sendWrite,
   withinWriteGate,
@@ -130,7 +130,7 @@ const rebootServerTool: ToolDefinition = {
     // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
     // later one — can be written without it. Nothing below runs unless the write is
     // in scope.
-    const serverId = requirePathSegment(args["server_id"], "server_id");
+    const serverId = pathArgument(args, "server_id");
     const org = await ctx.org.slug();
 
     await sendWrite(
@@ -190,8 +190,8 @@ const deploySiteTool: ToolDefinition = {
     // in scope.
     // Both segments are settled before anything is sent, exactly as on the read
     // path — and it matters more here, because the request they build is a write.
-    const serverId = requirePathSegment(args["server_id"], "server_id");
-    const siteId = requirePathSegment(args["site_id"], "site_id");
+    const serverId = pathArgument(args, "server_id");
+    const siteId = pathArgument(args, "site_id");
     const org = await ctx.org.slug();
 
     await sendWrite(
@@ -239,8 +239,8 @@ const resetDeploymentStateTool: ToolDefinition = {
     // in `./index.ts`, ahead of this handler, so that no write tool — this one or a
     // later one — can be written without it. Nothing below runs unless the write is
     // in scope.
-    const serverId = requirePathSegment(args["server_id"], "server_id");
-    const siteId = requirePathSegment(args["site_id"], "site_id");
+    const serverId = pathArgument(args, "server_id");
+    const siteId = pathArgument(args, "site_id");
     const org = await ctx.org.slug();
 
     await sendWrite(
