@@ -67,6 +67,8 @@ const WHY_200 =
   "a synchronous write answers 200, and no refused attempt can produce a response";
 const WHY_STATUS =
   "a write-path status mapping needs a response, and a refused attempt has none";
+const WHY_202_SYNC =
+  "the result must be shown not to claim a status, which needs a served non-200 2xx";
 
 /**
  * Writes are ON for this file, and both allowlists are cleared.
@@ -638,6 +640,57 @@ describe("a 200 is an outcome, not an acceptance", () => {
     expect(APPLIED_SYNCHRONOUSLY_LABEL).toContain("DONE rather than queued");
     expect(APPLIED_SYNCHRONOUSLY_LABEL).toContain("What it replaced is gone");
     expect(forge.calls).toEqual([expectedCall]);
+  });
+
+  it("claims no status, because it reads none", async () => {
+    // The label used to open "Forge applied this write synchronously and answered
+    // 200". Nothing here had looked: `ForgeClient` treats every 2xx as success and
+    // hands back the payload alone, and `sendWrite` discards even that — so the
+    // sentence was a number manufactured for the reader, in the one field whose job
+    // is to be trustworthy about what is known.
+    //
+    // Both digits are asserted absent, not just the one that was wrong: naming 202
+    // instead would be the same defect with a different value, since this server
+    // cannot tell the two apart.
+    expect(APPLIED_SYNCHRONOUSLY_LABEL).not.toContain("200");
+    expect(APPLIED_SYNCHRONOUSLY_LABEL).not.toContain("202");
+    // And what stands in the number's place: where the "done" claim actually comes
+    // from, and that the status was not read.
+    expect(APPLIED_SYNCHRONOUSLY_LABEL).toContain(
+      "does not read the status Forge returned",
+    );
+    expect(APPLIED_SYNCHRONOUSLY_LABEL).toContain("published contract");
+  });
+
+  it("says the same thing on a 202 as on a 200, having distinguished neither", async () => {
+    // The behavioural half, and the one that would have caught it: serve the status
+    // the result was claiming it had not received. `ForgeClient` accepts any 2xx, so
+    // this reaches `appliedSynchronously` exactly as a 200 does — and the result must
+    // therefore be the same result, because nothing about it was ever a reading of
+    // the status. A result that differed here would mean a status claim had crept
+    // back in; a result that claimed 200 here would be false.
+    const accepted = fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, WHY_202_SYNC, {
+      status: 202,
+      body: HOSTILE_200,
+    });
+    const applied = serving200();
+
+    const args = { server_id: SERVER, site_id: SITE, content: PLAIN_SCRIPT };
+    const onAccepted = (await run(
+      "update_deployment_script",
+      args,
+      accepted,
+    )) as AppliedWriteResult;
+    const on200 = await run("update_deployment_script", args, applied);
+
+    expect(onAccepted).toEqual(on200);
+    expect(emittedForm(onAccepted)).not.toContain("answered 200");
+    expect(onAccepted.applied_notice).toBe(APPLIED_SYNCHRONOUSLY_LABEL);
+    // The claim it does still make is the one it can stand behind, and the remedy
+    // for the case it cannot see travels in the same result.
+    expect(onAccepted.confirm_with).toContain("get_deployment_script");
+    expect(accepted.calls).toEqual([expectedCall]);
+    expect(applied.calls).toEqual([expectedCall]);
   });
 });
 

@@ -1308,15 +1308,35 @@ export function acceptedForProcessing(
 /**
  * What stands in front of the one write result that IS an outcome.
  *
- * It says three things a reader needs in this order: the write is done rather than
- * queued, what it destroyed, and that nothing below it came from Forge. The last of
- * those is the same structural guarantee `AcceptedWriteResult` carries — `sendWrite`
- * discards the response on every write path, so there is no field an upstream value
- * could occupy — and it is stated because the counts in `wrote` would otherwise read
- * like a report from the server rather than a measurement of what this call sent.
+ * It says four things a reader needs in this order: the write is done rather than
+ * queued, where that claim comes from, what the write destroyed, and that nothing
+ * below it came from Forge. The last of those is the same structural guarantee
+ * `AcceptedWriteResult` carries — `sendWrite` discards the response on every write
+ * path, so there is no field an upstream value could occupy — and it is stated
+ * because the counts in `wrote` would otherwise read like a report from the server
+ * rather than a measurement of what this call sent.
+ *
+ * THE SECOND OF THE FOUR IS WHY THIS SENTENCE NO LONGER NAMES A STATUS CODE. It used
+ * to open "Forge applied this write synchronously and answered 200", and nothing in
+ * this server had looked: `ForgeClient.request` treats every 2xx as success and
+ * returns the payload alone, `sendWrite` discards even that, so a 202 served on this
+ * PUT produced a result still claiming a 200. That is the unsafe direction of the
+ * structure `ACCEPTED_NOT_DONE_LABEL` has in the safe one — a number manufactured
+ * for the reader, in the one field whose whole job is to be trustworthy about what
+ * is known.
+ *
+ * The number is dropped rather than plumbed through, because no caller needs it: what
+ * a caller needs is "done, not queued", and that rests on the endpoint's published
+ * `sync` processing mode, not on this exchange. So the label says so, and says plainly
+ * that the status was not read — which is also the honest answer to the case the
+ * number was hiding. If Forge ever answers this call 202 the operation has BECOME
+ * asynchronous and "done rather than queued" is stale with it; nothing here can see
+ * that, so the label neither claims to nor pretends the question does not exist, and
+ * `confirm_with` — already the remedy for every other unknown on this path — is what
+ * settles it. Restore the number only by observing it, never by asserting it.
  */
 export const APPLIED_SYNCHRONOUSLY_LABEL =
-  "Forge applied this write synchronously and answered 200, so the change is DONE rather than queued — this is the only write on this server that is. What it replaced is gone: the previous content was overwritten, this server did not keep a copy, and nothing here can undo it. Nothing in this result is copied from Forge's response; the fields in wrote describe what THIS CALL SENT, measured from the content the caller supplied. To see what the resource holds now, read it back with the tool named in confirm_with.";
+  "Forge answered this write without an error, and this is the only write on this server whose Forge endpoint is published as synchronous — applied when answered rather than queued — so the change is DONE rather than queued. That comes from the endpoint's published contract and not from this exchange: this server does not read the status Forge returned, so it is not telling you one, and if Forge ever answers this call as accepted-for-processing instead, only the read-back below would show it. What it replaced is gone: the previous content was overwritten, this server did not keep a copy, and nothing here can undo it. Nothing in this result is copied from Forge's response; the fields in wrote describe what THIS CALL SENT, measured from the content the caller supplied. To see what the resource holds now, read it back with the tool named in confirm_with.";
 
 /**
  * What a write tool returns once Forge has applied the request rather than queued it.

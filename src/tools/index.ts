@@ -425,8 +425,11 @@ const updateDeploymentScriptTool: ToolDefinition = {
       CONFIRM_SCRIPT,
     );
 
-    // 200 and `sync`: the one write on this server that is an outcome rather than an
-    // acceptance. `wrote` describes the request; nothing is read out of the response.
+    // Published `sync`: the one write on this server that is an outcome rather than
+    // an acceptance. That is a property of the endpoint, not of the exchange above —
+    // nothing here saw a status, and `APPLIED_SYNCHRONOUSLY_LABEL` says so rather
+    // than naming one. `wrote` describes the request; nothing is read out of the
+    // response.
     return appliedSynchronously(
       { server_id: serverId, site_id: siteId },
       wrote,
