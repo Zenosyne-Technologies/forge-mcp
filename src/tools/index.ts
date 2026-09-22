@@ -374,6 +374,30 @@ function scriptWrite(args: Record<string, unknown>): ScriptWrite {
     : { body: { content, auto_source: autoSource }, wrote };
 }
 
+/**
+ * Deliberately NOT a tour of `set_push_to_deploy`.
+ *
+ * It is true that push-to-deploy may already be on, and that a script written now can
+ * then run on the next push with no `deploy_site` call — and it was considered for
+ * this description. It is not here, for three reasons.
+ *
+ * Nothing below is falsified by it. This description says the next deployment runs
+ * what you send; it never said the caller decides when that deployment happens, and
+ * it never promised a `deploy_site` call stands between the write and the run. So the
+ * omission leaves no wrong sentence to correct, only a further fact.
+ *
+ * The fact's home is the tool that installs the trigger, where it is stated — the
+ * authority moves at `set_push_to_deploy`, not here, and a composition described from
+ * both ends is a composition that drifts at one of them.
+ *
+ * And this description is already full. Its one unenforceable instruction is "read
+ * `get_deployment_script` FIRST", which is what stops a replacement clobbering a
+ * script nobody read; a second read-first direction pointing at `get_site` would
+ * compete with it for a caller's attention rather than add to it. There is also no
+ * room: at 485 of the 500 characters the suite allows, it would not fit without
+ * cutting the byte-exactness, the cap, the refusal-not-truncation rule or the
+ * synchronous-not-accepted rule, each of which prevents a specific wrong report.
+ */
 const updateDeploymentScriptTool: ToolDefinition = {
   name: "update_deployment_script",
   title: "Update deployment script",
@@ -484,11 +508,31 @@ function pushToDeployEndState(args: Record<string, unknown>): boolean {
   return enabled;
 }
 
+/**
+ * The one write on this server that hands the next deployment to somebody else.
+ *
+ * The other four are bounded acts: a deploy runs, a reboot completes, a state clears,
+ * a script is replaced, and each one's effect ends when the act ends. This one
+ * installs a STANDING TRIGGER. Turning push-to-deploy on moves the ability to run
+ * this site's deployment script from whoever holds the Forge token to whoever can
+ * push to the deployed branch — no human step in between, and no expiry. So the
+ * description leads with what that does to AUTHORITY rather than with the mechanism:
+ * "Forge deploys on every push" is true and is the smaller half of it.
+ *
+ * `FORGE_WRITABLE_SITE_IDS` constrains which site may receive this setting. It
+ * constrains nothing that happens afterwards, because afterwards there is no call
+ * through this server to constrain.
+ *
+ * The composition with `update_deployment_script` follows from that and is stated
+ * here, once, on the tool that installs the trigger: that tool writes what a deploy
+ * runs, this one decides what starts one. Its own description is not a tour of this
+ * one — see the block above it for why.
+ */
 const setPushToDeployTool: ToolDefinition = {
   name: "set_push_to_deploy",
   title: "Set push-to-deploy",
   description:
-    "Turns push-to-deploy on or off for one Forge site: with it on, Forge deploys that site on every push to its deployed branch. This CHANGES PRODUCTION INFRASTRUCTURE. enabled states the end state you want — true turns it on, false turns it off — and there is no toggle, so a call always asks for the state it names. Forge applies both directions asynchronously: a successful call means the change was ACCEPTED, not that it took effect. Read get_site and check quick_deploy.",
+    "Turns push-to-deploy on or off for one Forge site. This CHANGES PRODUCTION INFRASTRUCTURE. Turning it on DELEGATES DEPLOYMENT: anyone who can push to the deployed branch can run this site's deployment script, with no further approval and no expiry. Turning it off withdraws that. enabled is the end state — true turns it on, false turns it off — and there is no toggle. Both directions are asynchronous: a call means ACCEPTED, not that it took effect. Read get_site and check quick_deploy.",
   inputSchema: {
     server_id: z
       .string()
