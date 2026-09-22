@@ -455,8 +455,8 @@ const updateDeploymentScriptTool: ToolDefinition = {
  * false", and a model that re-reads the site needs to know which one it is making.
  */
 const CONFIRM_PUSH_TO_DEPLOY = {
-  on: "get_site for this server_id and site_id — its quick_deploy field is the answer, and it reads true once Forge has turned push-to-deploy on",
-  off: "get_site for this server_id and site_id — its quick_deploy field is the answer, and it reads false once Forge has turned push-to-deploy off",
+  on: "get_site for this site_id — its quick_deploy field is the answer, and it reads true once Forge has turned push-to-deploy on",
+  off: "get_site for this site_id — its quick_deploy field is the answer, and it reads false once Forge has turned push-to-deploy off",
 } as const;
 
 /**

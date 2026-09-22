@@ -544,6 +544,119 @@ describe("a 202 is an acceptance, never a completion", () => {
   });
 });
 
+/**
+ * Every `confirm_with` this server can emit, and the request that produces it.
+ *
+ * One row per write tool, plus the DELETE direction of `set_push_to_deploy`: the two
+ * directions carry different sentences, and the table above holds one row per tool
+ * name, so the second direction is named here and nowhere else.
+ *
+ * Derived from `WRITES` rather than written out again, so it inherits that table's
+ * completeness: the registration test above asserts `WRITES` is exactly the registry's
+ * non-read-only surface, so a write tool added later cannot reach the registry without
+ * a row, and cannot get a row without being checked below.
+ */
+const CONFIRM_CASES: {
+  label: string;
+  name: string;
+  args: Record<string, unknown>;
+  status: number;
+  call: RecordedCall;
+}[] = [
+  ...WRITES.map((write) => ({
+    label: write.name,
+    name: write.name,
+    args: write.args,
+    status: write.mode === "sync" ? 200 : 202,
+    call: expectedCall(write),
+  })),
+  {
+    label: "set_push_to_deploy disabling",
+    name: "set_push_to_deploy",
+    args: { server_id: "1001", site_id: "5001", enabled: false },
+    status: 202,
+    call: { url: row("set_push_to_deploy").url, method: "DELETE" },
+  },
+];
+
+/**
+ * The call a `confirm_with` names, read back out of the sentence itself.
+ *
+ * Every `confirm_with` on this server is written to one shape:
+ *
+ *     <tool_name> for this <argument> [and <argument>] [with <argument> <value>] — <prose>
+ *
+ * The HEAD, up to the em dash, is the call: the first snake_case token is the tool,
+ * and every snake_case token after it is an argument that tool is being asked for.
+ * The TAIL is prose about the answer, which is where a RESULT field — `quick_deploy`,
+ * `started_at`, `status` — may be named; those are not arguments and are not read as
+ * any.
+ *
+ * Reading a fact out of prose is a poor substitute for a field carrying it, and it is
+ * done here because the alternative was to leave it unchecked. `confirm_with` is a
+ * sentence a model reads, one string per direction; a structured form would be a new
+ * shape for the write path to carry for the sake of its own test.
+ *
+ * The shape is REQUIRED of these strings, not inferred from them. A future
+ * `confirm_with` written some other way fails the two assertions below rather than
+ * having its prose silently read as a call.
+ */
+function callNamedIn(confirm_with: string): {
+  tool: string;
+  arguments: string[];
+} {
+  // The separator, so the prose after it is never scanned for arguments.
+  expect(confirm_with).toContain(" — ");
+  const head = confirm_with.split(" — ")[0] ?? "";
+  const tokens = head.match(/[a-z][a-z0-9]*(?:_[a-z0-9]+)+/g) ?? [];
+  const [tool, ...args] = tokens;
+  expect(tool, `confirm_with names no tool: ${confirm_with}`).toBeDefined();
+  // The tool is named FIRST. A sentence that leads with prose would otherwise have
+  // its first incidental snake_case word read as the tool it sends a caller to.
+  expect(confirm_with.startsWith(`${tool as string} `)).toBe(true);
+  return { tool: tool as string, arguments: args };
+}
+
+describe("the read-back a write tool names is a call that tool can answer", () => {
+  it.each(CONFIRM_CASES)(
+    "$label names a registered read tool and only arguments that tool declares",
+    async (probe) => {
+      const forge = fakeFetchServingWrite(WRITE_IS_SERVED_ON_PURPOSE, WHY_202, {
+        status: probe.status,
+        body: {},
+      });
+
+      const result = (await run(probe.name, probe.args, forge)) as {
+        confirm_with: string;
+      };
+      // Asserted by hand, as every serving-fake test here is.
+      expect(forge.calls).toEqual([probe.call]);
+
+      const named = callNamedIn(result.confirm_with);
+      const target = tools.find((candidate) => candidate.name === named.tool);
+
+      // A read-back that names a tool nobody registered is an instruction a model
+      // cannot follow; one that names a WRITE tool is an instruction it should not.
+      expect(
+        target,
+        `${result.confirm_with} names no registered tool`,
+      ).toBeDefined();
+      expect(target?.annotations.readOnlyHint).toBe(true);
+
+      // And the arguments. `set_push_to_deploy` sent a caller to `get_site` "for this
+      // server_id and site_id" while `get_site` takes a site id alone — zod strips the
+      // extra key, so the call would have worked and the instruction would have stayed
+      // wrong forever. This is the assertion that would have caught it.
+      for (const argument of named.arguments) {
+        expect(
+          Object.keys(target?.inputSchema ?? {}),
+          `${named.tool} declares no ${argument}`,
+        ).toContain(argument);
+      }
+    },
+  );
+});
+
 describe("what a write tool does with a status Forge actually declares", () => {
   const EXPECTED: Record<number, string> = {
     403: "Forge refused the request (403)",
