@@ -80,6 +80,59 @@ function contextFor(forge: FakeFetch): ToolContext {
   return { client, org: new OrganizationResolver(client, ORG) };
 }
 
+/**
+ * Candidate values for a write tool's non-addressing arguments, tried in order.
+ *
+ * A boolean first and a script second, because that is the whole vocabulary the
+ * write surface takes today and each is rejected by the other's schema — so the
+ * first candidate a schema ACCEPTS is the one it meant. Nothing here is sensitive:
+ * a failing assertion prints the recorded call, body and all.
+ */
+const CANDIDATE_ARGUMENTS: unknown[] = [true, "#!/bin/sh\necho deploy\n"];
+
+/**
+ * The smallest set of arguments one write tool needs, read off its own schema.
+ *
+ * Built from `inputSchema` rather than written down per tool, for the reason every
+ * other list in this file is: a hand-written table is what the author of a
+ * mislabelled tool updates on the way past. Addressing arguments take the ids this
+ * file already uses; every other REQUIRED argument takes the first candidate its own
+ * schema accepts; an optional one is left out, because a minimal call is exactly the
+ * one that omits it.
+ *
+ * It throws rather than skipping when nothing fits, so a write tool taking an
+ * argument of a shape this file has never seen fails loudly here instead of being
+ * quietly exempted from the assertions below.
+ */
+function minimalArguments(definition: ToolDefinition): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+
+  for (const [key, declared] of Object.entries(definition.inputSchema)) {
+    if (key.endsWith("_id")) {
+      args[key] = key === "site_id" ? SITE : SERVER;
+      continue;
+    }
+    // `ZodRawShape` is typed as zod's core node, which carries no `safeParse`; every
+    // value in it is a `ZodType` and the registry would not load otherwise.
+    const schema = declared as z.ZodType;
+
+    // `undefined` parsing cleanly is what optional means, in any zod version.
+    if (schema.safeParse(undefined).success) continue;
+
+    const accepted = CANDIDATE_ARGUMENTS.find(
+      (candidate) => schema.safeParse(candidate).success,
+    );
+    if (accepted === undefined) {
+      throw new Error(
+        `${definition.name} declares ${key}, which no candidate value in this file satisfies — add one rather than leaving the tool untested.`,
+      );
+    }
+    args[key] = accepted;
+  }
+
+  return args;
+}
+
 describe("a tool annotated read-only issues nothing but GETs", () => {
   /**
    * The registry decides which tools this covers. Nothing else does.
@@ -431,10 +484,10 @@ describe("a handler cannot reach sendWrite without its own gate having run", () 
       const forge = fakeFetch({ body: {} });
 
       await definition
-        .handler({ server_id: SERVER, site_id: SITE }, contextFor(forge))
+        .handler(minimalArguments(definition), contextFor(forge))
         .catch(() => undefined);
 
-      expect(forge.calls.length).toBe(1);
+      expect(forge.calls.length, `${definition.name} built no write`).toBe(1);
       expect(forge.calls[0]?.method).not.toBe("GET");
     }
   });

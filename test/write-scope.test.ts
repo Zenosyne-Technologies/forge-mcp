@@ -1013,15 +1013,28 @@ describe("which allowlists apply is bound to a meaning, not to a spelling", () =
   it("is satisfied by every write tool actually registered", () => {
     // The registry loaded, so this already held — asserted anyway, so the property
     // is stated where a reader looks for it rather than implied by an import.
+    //
+    // The second assertion used to be that a write tool declares NOTHING but the two
+    // addressing arguments, which was true of the first three and is not a property
+    // of a write tool: `update_deployment_script` takes a script and
+    // `set_push_to_deploy` takes an end state. What has to hold is the property that
+    // one stood in for — that every OTHER argument is one this gate has looked at and
+    // found to address nothing — so each is now put to the gate on its own, beside
+    // the addressing pair. An argument that reads as a resource fails here whichever
+    // tool declares it, and a tool that declared only ids passes as it always did.
     for (const definition of tools.filter(
       (candidate) => candidate.annotations.readOnlyHint !== true,
     )) {
       expect(scopeVocabularyFault(definition.inputSchema)).toBeUndefined();
-      expect(Object.keys(definition.inputSchema).sort()).toEqual(
-        Object.keys(definition.inputSchema)
-          .filter((key) => ["server_id", "site_id"].includes(key))
-          .sort(),
-      );
+
+      for (const key of Object.keys(definition.inputSchema).filter(
+        (name) => !["server_id", "site_id"].includes(name),
+      )) {
+        expect(
+          scopeVocabularyFault({ server_id: z.string(), [key]: z.string() }),
+          `${definition.name} declares ${key}`,
+        ).toBeUndefined();
+      }
     }
   });
 });
