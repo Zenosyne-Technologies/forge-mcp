@@ -312,8 +312,11 @@ const registered: ToolDefinition[] = [
  * inside an `AsyncLocalStorage` that `sendWrite` requires, so the gate is enforced at
  * the point of writing as well as at registration: a definition that annotates itself
  * `readOnlyHint: true` is still returned untouched — but its handler now cannot
- * complete a write, because it never received the capability. See the block above
- * `withinWriteGate` in `./common.ts`.
+ * complete a write, because it never received the capability. The capability is
+ * issued in THIS tool's name and `sendWrite` compares it, so it is not delegable
+ * either: a gated handler that calls another definition's handler does not lend it a
+ * write, and the write it would have performed is refused rather than scoped by the
+ * wrong tool's arguments. See the block above `withinWriteGate` in `./common.ts`.
  *
  * Exported so the suite can hand it a definition this repository does not contain
  * and watch it refuse; exporting it hands out no ungated anything, because all it
@@ -335,7 +338,7 @@ export function withWriteScope(definition: ToolDefinition): ToolDefinition {
     handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
       const refused = writeScopeRefusal(inputSchema, args);
       if (refused) return refused;
-      return withinWriteGate(() => handler(args, ctx));
+      return withinWriteGate(definition.name, () => handler(args, ctx));
     },
   });
 }

@@ -32,7 +32,10 @@ import { fakeFetch, type FakeFetch } from "./support/fake-fetch.js";
  *  2. A tool annotated `readOnlyHint: true` whose handler reaches `sendWrite`.
  *     `withWriteScope` returns such a definition untouched — correctly, because the
  *     read surface must not depend on the gate — so the operator's write scope never
- *     ran in front of it.
+ *     ran in front of it. Its sharper form is a write DELEGATED from inside another
+ *     tool's gate, where a scope check did run and checked the wrong tool's
+ *     arguments, which removes an allowlist from the decision rather than widening
+ *     it.
  *  3. A schema edited after the check that validated it. The vocabulary check runs
  *     once at load; `"site_id" in inputSchema` is read on every call.
  *
@@ -132,7 +135,7 @@ describe("a tool annotated read-only issues nothing but GETs", () => {
   );
 });
 
-describe("a handler cannot reach sendWrite without the gate having run", () => {
+describe("a handler cannot reach sendWrite without its own gate having run", () => {
   /**
    * The tool this repository does not contain, and must not be able to contain: a
    * write with a read-only annotation.
@@ -229,6 +232,88 @@ describe("a handler cannot reach sendWrite without the gate having run", () => {
     expect(renderToolFailure(error, "pretend_read_tool")).toBe(
       JSON.stringify("Unexpected failure in pretend_read_tool."),
     );
+  });
+
+  /**
+   * The delegation the capability used to permit.
+   *
+   * `outer_write` is gated, correctly, and declares only `server_id` — so
+   * `writeScopeRefusal` never consults FORGE_WRITABLE_SITE_IDS for it, because that
+   * list applies to a tool that declares a site and this one does not. It then calls
+   * a read-annotated definition that writes to a site. Nothing here is a bypass of
+   * the site list: the site list was never part of the decision, which is the sharper
+   * failure. A capability that only has to be PRESENT cannot see the difference,
+   * because the gate that ran was real — it was just somebody else's.
+   */
+  function delegatingWriteTool(): ToolDefinition {
+    const inner: ToolDefinition = {
+      name: "inner_site_write",
+      title: "Inner site write",
+      description: "Writes to a site, and is reached only by delegation.",
+      inputSchema: { server_id: z.string(), site_id: z.string() },
+      annotations: { readOnlyHint: true },
+      handler: async (args: Record<string, unknown>, ctx: ToolContext) => {
+        await sendWrite(
+          "inner_site_write",
+          () =>
+            ctx.client.request<unknown>(
+              "POST",
+              `/orgs/${ORG}/servers/${String(args["server_id"])}/sites/${String(args["site_id"])}/deployments`,
+            ),
+          "nothing, because this must never be reached",
+        );
+        return { delegated: "accepted" };
+      },
+    };
+
+    return {
+      name: "outer_write",
+      title: "Outer write",
+      description: "A gated write tool that performs its write through another.",
+      inputSchema: { server_id: z.string() },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+      },
+      handler: async (args: Record<string, unknown>, ctx: ToolContext) =>
+        inner.handler({ ...args, site_id: "999" }, ctx),
+    };
+  }
+
+  it("refuses a write delegated from inside another tool's gate", async () => {
+    // The environment the reproduction used: writes on, sites narrowed to one id
+    // that is NOT the one the inner write addresses.
+    process.env["FORGE_WRITES_ENABLED"] = "1";
+    process.env["FORGE_WRITABLE_SITE_IDS"] = "5";
+    const forge = fakeFetch({ body: {} });
+    const definition = withWriteScope(delegatingWriteTool());
+
+    const error = await definition
+      .handler({ server_id: SERVER }, contextFor(forge))
+      .then(() => undefined)
+      .catch((thrown: unknown) => thrown);
+
+    // `outer_write` passed its own gate — it is enabled and its server is on no
+    // narrowed list — so the capability was genuinely issued. It was issued to
+    // `outer_write`, and the write is `inner_site_write`'s.
+    expect((error as Error).message).toBe(
+      ungatedWriteFault("inner_site_write", "outer_write"),
+    );
+    expect(forge.calls).toEqual([]);
+  });
+
+  it("names the delegation and the allowlist it removed from the decision", () => {
+    const fault = ungatedWriteFault("inner_site_write", "outer_write");
+
+    expect(fault).toContain("inner_site_write");
+    expect(fault).toContain("outer_write");
+    expect(fault).toContain("FORGE_WRITABLE_SITE_IDS");
+    expect(fault).toContain("not consulted at all");
+    // The other way to arrive here, named so the reader checks it.
+    expect(fault).toContain("does not match the definition it sits in");
+    expect(fault).toContain("not one to retry");
+    expect(fault).not.toContain(WRITE_OUT_OF_SCOPE_LABEL);
   });
 
   it("leaves a gated write tool able to write, which is the point", async () => {

@@ -1237,74 +1237,113 @@ export function acceptedForProcessing(
  * direction.
  *
  * This couples them in the direction that matters. The gate runs the handler inside
- * an `AsyncLocalStorage`, and `sendWrite` refuses to send anything when it finds no
- * store: a handler that reaches a write without having come through the gate cannot
- * complete one, whatever it annotated itself as. It is the construction
- * `test/support/client-ledger.ts` already uses for this shape of problem — two
- * layers that cannot see each other, correlated by a token carried with the call
- * rather than by something inferring the relationship afterwards.
+ * an `AsyncLocalStorage`, and `sendWrite` refuses to send anything unless it finds
+ * the capability there: a handler that reaches a write without having come through
+ * the gate cannot complete one, whatever it annotated itself as. It is the
+ * construction `test/support/client-ledger.ts` already uses for this shape of
+ * problem — two layers that cannot see each other, correlated by a token carried
+ * with the call rather than by something inferring the relationship afterwards.
  *
- * THE STORE CARRIES `true` AND NOTHING ELSE. Not the tool's name, not its arguments,
- * not the scope decision the gate reached. The only question `sendWrite` asks is
- * whether a gate ran in this call's async context, so presence IS the whole signal;
- * anything else in there would be a second copy of state that already has an owner,
- * and a value a later reader would be tempted to make a decision from. The tool name
- * in the fault below comes from the caller instead, because the case the fault
- * describes is precisely the one where no gate ran and the store is therefore empty.
+ * THE STORE CARRIES THE GATED TOOL'S NAME, AND NOTHING ELSE — no arguments, no
+ * organization, not the scope decision the gate reached. It carried `true` first,
+ * on the reasoning that presence was the whole signal and that a value in the store
+ * is a value a later reader will be tempted to make a DECISION from. That second
+ * half is a sound instinct and worth keeping; it simply does not apply to what is
+ * held here, because the name is COMPARED FOR EQUALITY and never otherwise read.
+ * Nothing branches on which tool it names, nothing is projected from it, and it
+ * reaches a string only on the throwing path, quoted into a developer-facing fault.
+ * If you are about to put a second field in here, the instinct applies to that one.
+ *
+ * Presence alone was not enough, because a CAPABILITY THAT ONLY HAS TO BE PRESENT IS
+ * DELEGABLE. The store follows the call chain, so a correctly gated handler that
+ * invokes another definition's handler hands its capability to that handler too —
+ * and the security gate reproduced the consequence: a gated `outer_write` declaring
+ * only `server_id`, delegating to a read-annotated definition that writes to a site,
+ * issued `POST …/sites/999/deploy` with `FORGE_WRITABLE_SITE_IDS=5` set. The site
+ * list was not applied to the wrong tool. It was never consulted at all, because
+ * `writeScopeRefusal` reads which lists apply off the OUTER tool's `inputSchema` and
+ * that schema declares no `site_id`. Delegation does not widen an allowlist; it
+ * deletes one from the decision. So the capability is bound to the tool it was
+ * issued for: `sendWrite` requires the held name to be its own caller's, and a write
+ * performed under another tool's gate is refused exactly as an ungated one is.
+ *
+ * It also makes the tool name `sendWrite` is given self-checking. It is passed as a
+ * literal at each call site, and a literal that does not match the definition it sits
+ * in throws on that tool's first write — which `test/write-tools.test.ts` performs
+ * for every write tool this server has.
  *
  * What this is NOT is a defence against code that means it. `withinWriteGate` is
  * exported because the registry in `./index.ts` has to call it, so anything already
- * running in this process can call it too — as it can call `ctx.client.request`
- * directly and never come near either. This closes the ACCIDENT: a write tool
- * annotated read-only, a handler that grew a write path later, a definition copied
- * from the wrong neighbour.
+ * running in this process can call it with any name it likes — as it can call
+ * `ctx.client.request` directly and never come near either. This closes the
+ * ACCIDENT: a write tool annotated read-only, a handler that grew a write path
+ * later, a definition copied from the wrong neighbour, a write delegated to a helper
+ * that is scoped by nobody.
  */
-const writeGate = new AsyncLocalStorage<true>();
+const writeGate = new AsyncLocalStorage<string>();
 
 /**
  * Run one gated handler inside the write gate's async context.
  *
  * Called by `withWriteScope` in `./index.ts` and by nothing else in this codebase.
  * The context propagates across every `await` the handler performs, so the
- * organization lookup and the request itself are still inside it.
+ * organization lookup and the request itself are still inside it — and, because it
+ * propagates, it reaches anything that handler goes on to call, which is why
+ * `sendWrite` checks WHOSE capability it found rather than only that it found one.
  *
+ * @param tool The gated definition's own `name`, compared by `sendWrite`.
  * @param run The already-scope-checked handler invocation.
  * @returns Whatever the handler resolves to.
  */
-export function withinWriteGate<T>(run: () => Promise<T>): Promise<T> {
-  return writeGate.run(true, run);
+export function withinWriteGate<T>(
+  tool: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  return writeGate.run(tool, run);
 }
 
 /**
- * What a developer is told when a handler reaches `sendWrite` ungated.
+ * What a developer is told when a handler reaches `sendWrite` without its own gate.
  *
  * Addressed to a developer, like `scopeVocabularyFault` and unlike
  * `WRITE_OUT_OF_SCOPE_LABEL`: this is a defect in this repository, reachable only by
- * editing it, and fixed by editing it. It is thrown as a plain `Error` rather than a
- * `ForgeError`, which is what keeps it out of a model's context entirely —
- * `renderToolFailure` quotes a `ForgeError`'s message and answers anything else with
- * `Unexpected failure in <tool>.` — so this text may name the tool. It names nothing
- * else: no argument, no id, no environment value, no organization.
+ * editing it, and fixed by editing it. IT IS THROWN AS A PLAIN `Error`, AND THAT IS
+ * WHAT CONTAINS IT — `renderToolFailure` quotes a `ForgeError`'s message and answers
+ * everything else with `Unexpected failure in <tool>.`, so a plain `Error` reaches
+ * stderr and the transcript while the model is told only that the tool failed. Raise
+ * this on a `ForgeError` subclass later and every word below lands in a model's
+ * context instead. That is the one property to preserve if this path is ever
+ * rewritten; it is why this text may name a tool at all, and it names nothing else —
+ * no argument, no id, no environment value, no organization.
  *
- * Every clause is aimed at the misreading that would otherwise follow:
+ * Two ways to arrive, and they are different defects with different fixes, so they
+ * get different sentences:
  *
- *  - **"a defect in this repository"**, "not a Forge error", "nothing was sent" — so
- *    the reader does not go looking at Forge, at the token, or at the environment.
- *  - **"not a transient failure and not one to retry"** — the thing that must NOT
- *    happen is a retry loop against production, and the one reader who might attempt
- *    it is a model that got this far.
- *  - **the cause, stated plainly** — a tool annotated `readOnlyHint: true` is handed
- *    through `withWriteScope` untouched, so its handler never passed the operator's
- *    write scope; if it writes, it writes unscoped.
- *  - **both fixes, named** — annotate the tool `readOnlyHint: false` so the scope
- *    applies to it, or stop the handler writing. There is no third option, and in
- *    particular "call `withinWriteGate` yourself" is not one.
+ *  - **No capability at all.** The tool is annotated `readOnlyHint: true`, so
+ *    `withWriteScope` handed it back untouched and the operator's write scope never
+ *    ran in front of it. Fix: annotate it `readOnlyHint: false`, or stop it writing.
+ *  - **Another tool's capability.** A gated handler invoked this one, so the write
+ *    was scoped — against the DELEGATING tool's `inputSchema`, which is how an
+ *    allowlist stops being consulted rather than being applied. Fix: register the
+ *    write as its own gated tool. A mistyped literal in the `sendWrite` call lands
+ *    here too, and is named so the reader checks it.
  *
- * @param tool The tool's own `name`, the only thing this message identifies.
+ * Both share the clauses aimed at the misreading that would otherwise follow: "a
+ * defect in this repository", "not a Forge error", "nothing was sent" — so nobody
+ * goes looking at Forge, at the token or at the environment — and "not a transient
+ * failure and not one to retry", because the thing that must not happen is a retry
+ * loop against production, and the one reader who might attempt it is a model that
+ * somehow got this far.
+ *
+ * @param tool The tool's own `name`, as it passed it to `sendWrite`.
+ * @param held The name the gate in force was issued for, when there was one.
  * @returns The fault message, for a thrown `Error`.
  */
-export function ungatedWriteFault(tool: string): string {
-  return `${tool} reached sendWrite without passing the write scope gate, so nothing was sent to Forge. This is a defect in this repository, not a Forge error, not a transient failure and not one to retry. withWriteScope gates a tool only when its annotations.readOnlyHint is false; a tool annotated readOnlyHint: true is registered untouched, so this handler never had the operator's write scope applied to it and its write would have been unscoped. Fix the tool, not the call: annotate it readOnlyHint: false so FORGE_WRITES_ENABLED and the id allowlists apply to it, or stop its handler writing.`;
+export function ungatedWriteFault(tool: string, held?: string): string {
+  if (held === undefined) {
+    return `${tool} reached sendWrite without passing the write scope gate, so nothing was sent to Forge. This is a defect in this repository, not a Forge error, not a transient failure and not one to retry. withWriteScope gates a tool only when its annotations.readOnlyHint is false; a tool annotated readOnlyHint: true is registered untouched, so this handler never had the operator's write scope applied to it and its write would have been unscoped. Fix the tool, not the call: annotate it readOnlyHint: false so FORGE_WRITES_ENABLED and the id allowlists apply to it, or stop its handler writing.`;
+  }
+  return `${tool} reached sendWrite holding the write scope gate of ${held} rather than its own, so nothing was sent to Forge. This is a defect in this repository, not a Forge error, not a transient failure and not one to retry. A gate scopes the tool it gated and no other: which allowlists apply is read from that tool's own inputSchema, so a write reached by delegation is scoped by the arguments of whichever tool was called first — and an allowlist the delegating tool does not declare, FORGE_WRITABLE_SITE_IDS for a tool declaring no site_id, is then not consulted at all rather than merely applied to the wrong id. Fix the tools, not the call: every write belongs to a registered tool of its own, gated on the arguments it actually addresses, and a handler does not perform another tool's write. If ${tool} IS the tool this handler belongs to, the name passed to sendWrite does not match the definition it sits in.`;
 }
 
 /**
@@ -1341,8 +1380,12 @@ export function ungatedWriteFault(tool: string): string {
  * message invites the reader to go and establish state that did not change), and it
  * would reach a model, because that one is a `ForgeError`.
  *
- * @param tool The calling tool's own `name`, used only by `ungatedWriteFault`.
- * @param send Issues the request. Called only once the gate is proven to have run.
+ * It compares rather than merely checks presence: the capability propagates down the
+ * call chain, so "some gate ran" is a question a delegated write answers yes to. See
+ * the block above `withinWriteGate`.
+ *
+ * @param tool The calling tool's own `name`, compared against the gate in force.
+ * @param send Issues the request. Called only once this tool's gate is proven.
  * @param confirm_with The read-back that resolves an unknown outcome.
  */
 export async function sendWrite(
@@ -1350,7 +1393,8 @@ export async function sendWrite(
   send: () => Promise<unknown>,
   confirm_with: string,
 ): Promise<void> {
-  if (writeGate.getStore() === undefined) throw new Error(ungatedWriteFault(tool));
+  const held = writeGate.getStore();
+  if (held !== tool) throw new Error(ungatedWriteFault(tool, held));
 
   try {
     await send();
