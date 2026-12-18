@@ -1,0 +1,22 @@
+{
+  "enabledPlugins": {
+    "codeguard-security@project-codeguard": true
+  },
+  "extraKnownMarketplaces": {
+    "project-codeguard": {
+      "source": {
+        "source": "github",
+        "repo": "cosai-oasis/project-codeguard",
+        "ref": "v1.5.0"
+      }
+    },
+    "emprove": {
+      "autoUpdate": true,
+      "source": {
+        "source": "github",
+        "repo": "Zenosyne-Technologies/emprove-marketplace"
+      }
+    }
+  },
+  "outputStyle": "marvin:marvin"
+}

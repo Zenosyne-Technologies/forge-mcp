@@ -5,3 +5,4 @@ dist/
 .claude/telemetry-context.json
 .marvin/
 CLAUDE.md
+.claude/worktrees/
