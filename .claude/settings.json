@@ -7,7 +7,7 @@
       "source": {
         "source": "github",
         "repo": "cosai-oasis/project-codeguard",
-        "ref": "v1.5.0"
+        "ref": "5bfe8f937bf0a60bc567403a09280412007bc9cc"
       }
     },
     "emprove": {
